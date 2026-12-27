@@ -11,7 +11,7 @@ An open-source Governance, Risk & Compliance toolkit. OpenGRC is at the foundati
 - [ ] Authentication and user roles
 - [ ] ITGC/control register
 - [ ] Risk register
-- [ ] Evidence management
+- [ ] Evidence managementa
 - [ ] Audit findings and remediation
 - [ ] Reporting
 
