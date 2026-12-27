@@ -4,6 +4,8 @@ An open-source Governance, Risk & Compliance toolkit. OpenGRC is a development G
 
 ## Current status
 
+See [USER_GUIDE.md](USER_GUIDE.md) for instructions for everyday users and administrators.
+
 - [x] Development environment with Docker Compose
 - [x] FastAPI API with health endpoint
 - [x] PostgreSQL service and database health check
