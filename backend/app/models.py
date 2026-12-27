@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db.session import Base
 
@@ -42,6 +42,10 @@ class Control(Base):
     frequency: Mapped[str] = mapped_column(String(20), nullable=False, default="Quarterly")
     assessment_status: Mapped[str] = mapped_column(String(20), nullable=False, default="Not Assessed")
     rating: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    due_date: Mapped[object | None] = mapped_column(Date, nullable=True)
+    review_status: Mapped[str] = mapped_column(String(24), nullable=False, default="Not Submitted")
+    reviewer_email: Mapped[str] = mapped_column(String(254), nullable=False, default="")
+    review_notes: Mapped[str] = mapped_column(Text, default="")
     evidence_description: Mapped[str] = mapped_column(Text, default="")
     assessment_notes: Mapped[str] = mapped_column(Text, default="")
     is_starter: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -68,6 +72,9 @@ class Finding(Base):
     owner: Mapped[str] = mapped_column(String(120), default="")
     remediation_plan: Mapped[str] = mapped_column(Text, default="")
     due_date: Mapped[object | None] = mapped_column(Date, nullable=True)
+    review_status: Mapped[str] = mapped_column(String(24), nullable=False, default="Not Submitted")
+    reviewer_email: Mapped[str] = mapped_column(String(254), nullable=False, default="")
+    review_notes: Mapped[str] = mapped_column(Text, default="")
     control_id: Mapped[int | None] = mapped_column(ForeignKey("controls.id", ondelete="SET NULL"), nullable=True)
     risk_id: Mapped[int | None] = mapped_column(ForeignKey("risks.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -124,3 +131,15 @@ class AuditLog(Base):
     entity_id: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     details: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class NotificationDelivery(Base):
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (UniqueConstraint("user_id", "delivery_date", name="uq_notification_delivery_user_date"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    delivery_date: Mapped[object] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="Pending")
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    sent_at: Mapped[object | None] = mapped_column(DateTime(timezone=True), nullable=True)

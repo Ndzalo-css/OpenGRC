@@ -10,7 +10,7 @@ from app.audit import record_audit
 from app.core.config import settings
 from app.core.security import SESSION_COOKIE, current_user, hash_password, new_session, require_roles, revoke_user_sessions, verify_password
 from app.db.session import get_db
-from app.models import AuditLog, SystemSetting, User, UserSession
+from app.models import AuditLog, NotificationDelivery, SystemSetting, User, UserSession
 from app.schemas import AuditLogOut, LoginInput, SettingsUpdate, UserCreate, UserOut, UserUpdate
 
 router = APIRouter()
@@ -145,20 +145,49 @@ def delete_user(user_id: int, db: Session = Depends(get_db), actor: User = Depen
 @router.get("/api/settings", tags=["Settings"])
 def get_settings(db: Session = Depends(get_db), _user: User = Depends(require_roles(*ADMIN))):
     setting = db.get(SystemSetting, "workspace_name")
-    return {"workspace_name": setting.value if setting else "OpenGRC Control Center", "session_ttl_hours": settings.session_ttl_hours, "secure_cookie": settings.cookie_secure}
+    reminders = db.get(SystemSetting, "email_reminders_enabled")
+    reminder_days = db.get(SystemSetting, "reminder_days")
+    recent_deliveries = db.execute(select(NotificationDelivery, User.email).join(User, User.id == NotificationDelivery.user_id).order_by(NotificationDelivery.delivery_date.desc(), NotificationDelivery.id.desc()).limit(10)).all()
+    return {
+        "workspace_name": setting.value if setting else "OpenGRC Control Center",
+        "session_ttl_hours": settings.session_ttl_hours,
+        "secure_cookie": settings.cookie_secure,
+        "email_reminders_enabled": reminders.value.lower() == "true" if reminders else False,
+        "reminder_days": int(reminder_days.value) if reminder_days else 7,
+        "smtp_configured": bool(settings.smtp_host.strip() and settings.smtp_sender.strip()),
+        "smtp_sender": settings.smtp_sender,
+        "recent_notification_deliveries": [{"recipient": email, "delivery_date": delivery.delivery_date, "status": delivery.status, "sent_at": delivery.sent_at, "last_error": delivery.last_error} for delivery, email in recent_deliveries],
+    }
 
 
 @router.put("/api/settings", tags=["Settings"])
 def update_settings(data: SettingsUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(*ADMIN))):
+    if data.email_reminders_enabled and not (settings.smtp_host.strip() and settings.smtp_sender.strip()):
+        raise HTTPException(400, "Configure SMTP_HOST and SMTP_SENDER in the server environment before enabling email reminders")
     setting = db.get(SystemSetting, "workspace_name")
     if setting is None:
         setting = SystemSetting(key="workspace_name", value=data.workspace_name.strip())
         db.add(setting)
     else:
         setting.value = data.workspace_name.strip()
-    record_audit(db, user, "update", "settings", "workspace_name", "Workspace name updated")
+    for key, value in (("email_reminders_enabled", str(data.email_reminders_enabled).lower()), ("reminder_days", str(data.reminder_days))):
+        stored = db.get(SystemSetting, key)
+        if stored is None:
+            db.add(SystemSetting(key=key, value=value))
+        else:
+            stored.value = value
+    record_audit(db, user, "update", "settings", "workspace", "Workspace and notification settings updated")
     db.commit()
-    return {"workspace_name": setting.value, "session_ttl_hours": settings.session_ttl_hours, "secure_cookie": settings.cookie_secure}
+    return {
+        "workspace_name": setting.value,
+        "session_ttl_hours": settings.session_ttl_hours,
+        "secure_cookie": settings.cookie_secure,
+        "email_reminders_enabled": data.email_reminders_enabled,
+        "reminder_days": data.reminder_days,
+        "smtp_configured": bool(settings.smtp_host.strip() and settings.smtp_sender.strip()),
+        "smtp_sender": settings.smtp_sender,
+        "recent_notification_deliveries": [],
+    }
 
 
 @router.get("/api/audit-logs", response_model=list[AuditLogOut], tags=["Audit Logs"])

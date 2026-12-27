@@ -1,7 +1,7 @@
 import csv
 import io
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
@@ -15,12 +15,11 @@ from app.core.config import settings
 from app.core.security import current_user, hash_password, require_roles, revoke_user_sessions
 from app.audit import record_audit
 from app.auth_routes import router as auth_router
-from app.db.session import Base, engine, get_db
+from app.db.session import engine, get_db
 from app.models import Control, Evidence, Finding, Risk, SystemSetting, User
-from app.schemas import ControlCreate, ControlOut, EvidenceOut, EvidenceUpdate, FindingCreate, FindingOut, LoginInput, RiskCreate, RiskOut
+from app.schemas import ControlCreate, ControlOut, EvidenceOut, EvidenceUpdate, FindingCreate, FindingOut, LoginInput, ReviewDecision, RiskCreate, RiskOut
 
-Base.metadata.create_all(bind=engine)
-app = FastAPI(title=settings.app_name, description="Open-source GRC toolkit API", version="0.5.0")
+app = FastAPI(title=settings.app_name, description="Open-source GRC toolkit API", version="0.7.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"],
@@ -85,9 +84,6 @@ def seed_starter_controls():
         db.commit()
 
 
-seed_starter_controls()
-
-
 def seed_initial_admin():
     email = settings.initial_admin_email.strip().casefold()
     password = settings.initial_admin_password
@@ -109,12 +105,9 @@ def seed_initial_admin():
         db.commit()
 
 
-seed_initial_admin()
-
-
 @app.get("/")
 def root():
-    return {"name": "OpenGRC API", "version": "0.5.0", "docs": "/docs"}
+    return {"name": "OpenGRC API", "version": "0.6.0", "docs": "/docs"}
 
 
 @app.get("/api/health")
@@ -181,8 +174,84 @@ def list_controls(db: Session = Depends(get_db), user: User = Depends(current_us
     return db.scalars(select(Control).order_by(Control.reference)).all()
 
 
+def validate_reviewer(reviewer_email: str, db: Session):
+    if not reviewer_email:
+        return
+    reviewer = db.scalar(select(User).where(func.lower(User.email) == reviewer_email.strip().casefold(), User.is_active.is_(True)))
+    if reviewer is None or reviewer.role not in ("Admin", "Auditor"):
+        raise HTTPException(422, "Choose an active Admin or Auditor as the reviewer")
+
+
+@app.get("/api/reviewers", tags=["Workflow"])
+def list_reviewers(db: Session = Depends(get_db), _user: User = Depends(current_user)):
+    reviewers = db.scalars(select(User).where(User.is_active.is_(True), User.role.in_(("Admin", "Auditor"))).order_by(User.full_name)).all()
+    return [{"email": reviewer.email, "full_name": reviewer.full_name, "role": reviewer.role} for reviewer in reviewers]
+
+
+@app.get("/api/tasks", tags=["Workflow"])
+def list_tasks(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    today = date.today()
+    reminder_date = today + timedelta(days=7)
+    tasks = []
+
+    def add_task(entity, record, kind, title, assignee, due_date):
+        tasks.append({
+            "id": f"{entity}:{record.id}:{kind}", "entity": entity, "entity_id": record.id,
+            "reference": record.reference, "title": title, "kind": kind, "assignee": assignee,
+            "due_date": due_date.isoformat() if due_date else None,
+            "overdue": bool(due_date and due_date < today),
+            "reminder": bool(due_date and due_date <= reminder_date),
+        })
+
+    owner_name = user.full_name.strip().casefold()
+    controls = db.scalars(select(Control).order_by(Control.due_date, Control.reference)).all()
+    for control in controls:
+        if control.owner.strip().casefold() == owner_name and control.assessment_status != "Assessed" and control.review_status != "Pending Review":
+            add_task("control", control, "assessment", "Complete control assessment", control.owner, control.due_date)
+        if control.review_status == "Pending Review" and (user.role == "Admin" or control.reviewer_email.casefold() == user.email.casefold()):
+            add_task("control", control, "review", "Review control assessment", user.full_name, control.due_date)
+
+    findings = db.scalars(select(Finding).order_by(Finding.due_date, Finding.reference)).all()
+    for finding in findings:
+        if finding.owner.strip().casefold() == owner_name and finding.status not in ("Remediated", "Closed") and finding.review_status != "Pending Review":
+            add_task("finding", finding, "remediation", "Complete finding remediation", finding.owner, finding.due_date)
+        if finding.review_status == "Pending Review" and (user.role == "Admin" or finding.reviewer_email.casefold() == user.email.casefold()):
+            add_task("finding", finding, "review", "Review finding remediation", user.full_name, finding.due_date)
+
+    tasks.sort(key=lambda item: (not item["overdue"], item["due_date"] or "9999-12-31", item["reference"]))
+    return {"items": tasks, "overdue": sum(task["overdue"] for task in tasks), "reminders": sum(task["reminder"] for task in tasks), "pending_reviews": sum(task["kind"] == "review" for task in tasks)}
+
+
+@app.post("/api/workflow/{entity}/{record_id}/decision", tags=["Workflow"])
+def decide_review(entity: str, record_id: int, data: ReviewDecision, db: Session = Depends(get_db), user: User = Depends(require_roles("Admin", "Auditor"))):
+    model = Control if entity == "control" else Finding if entity == "finding" else None
+    if model is None:
+        raise HTTPException(404, "Workflow item not found")
+    record = db.get(model, record_id)
+    if record is None:
+        raise HTTPException(404, "Workflow item not found")
+    if record.review_status != "Pending Review":
+        raise HTTPException(409, "This item is not waiting for review")
+    if user.role != "Admin" and record.reviewer_email.casefold() != user.email.casefold():
+        raise HTTPException(403, "Only the assigned reviewer or an Admin can decide this review")
+    record.review_status = data.decision
+    record.review_notes = data.notes
+    if data.decision == "Changes Requested":
+        if entity == "control":
+            record.assessment_status = "In Progress"
+            record.rating = None
+        else:
+            record.status = "In Progress"
+    elif entity == "finding":
+        record.status = "Closed"
+    record_audit(db, user, data.decision.lower().replace(" ", "_"), f"{entity}_review", record.id, data.notes or record.reference)
+    db.commit()
+    return {"id": record.id, "review_status": record.review_status, "status": getattr(record, "assessment_status", getattr(record, "status", ""))}
+
+
 @app.post("/api/controls", response_model=ControlOut, status_code=201, tags=["ITGC Controls"])
 def create_control(data: ControlCreate, db: Session = Depends(get_db), user: User = Depends(require_roles("Admin", "Auditor"))):
+    validate_reviewer(data.reviewer_email, db)
     obj = Control(**data.model_dump(), is_starter=False)
     db.add(obj)
     try:
@@ -215,7 +284,18 @@ def update_control(control_id: int, data: ControlCreate, db: Session = Depends(g
         raise HTTPException(403, "Control Owners can update only controls assigned to them")
     if user.role == "Control Owner" and data.owner.strip().casefold() != user.full_name.strip().casefold():
         raise HTTPException(403, "Control Owners cannot reassign control ownership")
-    for key, value in data.model_dump().items():
+    if user.role == "Control Owner":
+        if data.reviewer_email != obj.reviewer_email or data.review_status != obj.review_status:
+            raise HTTPException(403, "Control Owners cannot change reviewer assignments or review decisions")
+    else:
+        validate_reviewer(data.reviewer_email, db)
+    values = data.model_dump()
+    if user.role == "Control Owner" and data.assessment_status == "Assessed":
+        if not obj.reviewer_email:
+            raise HTTPException(422, "An Admin or Auditor must assign a reviewer before assessment submission")
+        values["review_status"] = "Pending Review"
+        values["review_notes"] = ""
+    for key, value in values.items():
         setattr(obj, key, value)
     try:
         record_audit(db, user, "update", "control", obj.id, obj.reference)
@@ -245,13 +325,16 @@ def validate_finding_links(data: FindingCreate, db: Session):
 
 
 @app.get("/api/findings", response_model=list[FindingOut], tags=["Audit Findings"])
-def list_findings(db: Session = Depends(get_db), _user: User = Depends(current_user)):
+def list_findings(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    if user.role == "Control Owner":
+        return db.scalars(select(Finding).where(func.lower(Finding.owner) == user.full_name.casefold()).order_by(Finding.created_at.desc(), Finding.id.desc())).all()
     return db.scalars(select(Finding).order_by(Finding.created_at.desc(), Finding.id.desc())).all()
 
 
 @app.post("/api/findings", response_model=FindingOut, status_code=201, tags=["Audit Findings"])
 def create_finding(data: FindingCreate, db: Session = Depends(get_db), user: User = Depends(require_roles("Admin", "Auditor"))):
     validate_finding_links(data, db)
+    validate_reviewer(data.reviewer_email, db)
     obj = Finding(**data.model_dump())
     db.add(obj)
     try:
@@ -274,12 +357,29 @@ def get_finding(finding_id: int, db: Session = Depends(get_db), _user: User = De
 
 
 @app.put("/api/findings/{finding_id}", response_model=FindingOut, tags=["Audit Findings"])
-def update_finding(finding_id: int, data: FindingCreate, db: Session = Depends(get_db), user: User = Depends(require_roles("Admin", "Auditor"))):
+def update_finding(finding_id: int, data: FindingCreate, db: Session = Depends(get_db), user: User = Depends(require_roles("Admin", "Auditor", "Control Owner"))):
     obj = db.get(Finding, finding_id)
     if not obj:
         raise HTTPException(404, "Finding not found")
+    if user.role == "Control Owner":
+        if obj.owner.strip().casefold() != user.full_name.strip().casefold():
+            raise HTTPException(403, "Control Owners can update only findings assigned to them")
+        if data.owner.strip().casefold() != user.full_name.strip().casefold() or data.reviewer_email != obj.reviewer_email or data.review_status != obj.review_status:
+            raise HTTPException(403, "Control Owners cannot reassign owners, reviewers, or review decisions")
+        if data.severity != obj.severity or data.control_id != obj.control_id or data.risk_id != obj.risk_id or data.reference != obj.reference:
+            raise HTTPException(403, "Control Owners may update remediation details only")
+        if data.status not in ("In Progress", "Remediated"):
+            raise HTTPException(422, "Control Owners may move findings to In Progress or Remediated")
+        if data.status == "Remediated" and not obj.reviewer_email:
+            raise HTTPException(422, "An Admin or Auditor must assign a reviewer before remediation submission")
     validate_finding_links(data, db)
-    for key, value in data.model_dump().items():
+    if user.role != "Control Owner":
+        validate_reviewer(data.reviewer_email, db)
+    values = data.model_dump()
+    if user.role == "Control Owner" and data.status == "Remediated":
+        values["review_status"] = "Pending Review"
+        values["review_notes"] = ""
+    for key, value in values.items():
         setattr(obj, key, value)
     try:
         record_audit(db, user, "update", "finding", obj.id, obj.reference)

@@ -1,6 +1,6 @@
 # OpenGRC
 
-An open-source Governance, Risk & Compliance toolkit. OpenGRC is at the foundation stage: this first release provides a runnable development environment, a light dashboard shell, a FastAPI backend, and PostgreSQL connectivity.
+An open-source Governance, Risk & Compliance toolkit. OpenGRC is a development GRC workspace with a React dashboard, a FastAPI backend, PostgreSQL storage, and role-based workflows for risks, controls, findings, evidence, and reviews.
 
 ## Current status
 
@@ -14,6 +14,8 @@ An open-source Governance, Risk & Compliance toolkit. OpenGRC is at the foundati
 - [x] Evidence management
 - [x] Audit findings and remediation
 - [x] Reporting
+- [x] Workflow tasks, due reminders, and review approvals
+- [x] Versioned database migrations and scheduled email reminders
 
 ## Requirements (Windows)
 
@@ -44,6 +46,38 @@ Stop the application:
 docker compose down
 ```
 
+## Run backend scripts
+
+Put project scripts in `backend/scripts/`. The backend management runner loads OpenGRC's settings, database, and models before running a script:
+
+```powershell
+docker compose exec backend python manage.py run scripts/list_controls.py
+```
+
+Pass arguments after `--` when a script needs them:
+
+```powershell
+docker compose exec backend python manage.py run scripts/my_task.py -- --dry-run
+```
+
+Open an interactive Python shell with the models and database session factory ready:
+
+```powershell
+docker compose exec backend python manage.py shell
+```
+
+Use `SessionLocal()` in scripts to open a database session. The example `backend/scripts/list_controls.py` prints the current control inventory.
+
+Database setup and user accounts are also available as commands:
+
+```powershell
+docker compose exec backend python manage.py migrate
+docker compose exec backend python manage.py createsuperuser
+docker compose exec backend python manage.py createuser --role Viewer
+```
+
+`createsuperuser` creates an Admin. `createuser` defaults to Viewer; use `--role "Control Owner"`, `--role Auditor`, or another supported role as needed. Both account commands prompt for a password without echoing it and require at least 12 characters. You can pass `--email` and `--name` to prefill those prompts.
+
 Stop and remove the development database volume (this permanently deletes local database data):
 
 ```powershell
@@ -59,6 +93,7 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 $env:DATABASE_URL = "postgresql+psycopg://opengrc:opengrc_dev_password@localhost:5432/opengrc"
+py manage.py migrate
 uvicorn app.main:app --reload
 ```
 
@@ -99,7 +134,7 @@ OpenGRC/
 
 ## Security notes
 
-This is a development starter, not a production-ready GRC platform. The included database credentials are for local development only. Before any public or production deployment, configure secrets securely, enable secure cookies over HTTPS, add login rate limiting, review upload and backup controls, add database migrations, and complete security testing. Do not store real audit evidence or confidential company information in this starter.
+This remains a development GRC workspace. The included database credentials are for local development only. Before public deployment, configure secrets securely, enable secure cookies over HTTPS, add login rate limiting, review upload and backup controls, and complete security testing. Do not store real audit evidence or confidential company information in this starter.
 
 ## Contributing
 
@@ -116,7 +151,7 @@ The risk register supports create, read, update and delete operations, text sear
 
 API: `GET/POST /api/risks`, `GET/PUT/DELETE /api/risks/{risk_id}`.
 
-This remains a development release. Before production use, add authentication/authorization, audit trails, database migrations, backups, security testing and organisation-specific risk methodology configuration.
+This remains a development release. Before production use, complete deployment security review, backup restore drills, login rate limiting, and organisation-specific risk methodology configuration.
 
 ## Phase 3: ITGC Control Management
 
@@ -136,8 +171,32 @@ API: `GET/POST /api/findings`, `GET/PUT/DELETE /api/findings/{finding_id}`; `GET
 
 ## Phase 5: Authentication and Access Control
 
-OpenGRC uses database-backed sessions in an HttpOnly, SameSite=Lax cookie, with CSRF tokens required for state-changing requests. Passwords are stored as scrypt hashes. Roles are Admin, Auditor, Control Owner, and Viewer. The API enforces permissions independently of the UI: viewers can read registers and reports; auditors can manage risks, controls, findings, and evidence; control owners can update controls assigned to their user name and manage linked evidence; administrators can manage all records, users, and workspace settings. Only administrators can delete business records. Audit logs capture sign-ins, record changes, evidence downloads, report exports, user administration, and workspace settings changes.
+OpenGRC uses database-backed sessions in an HttpOnly, SameSite=Lax cookie, with CSRF tokens required for state-changing requests. Passwords are stored as scrypt hashes. Roles are Admin, Auditor, Control Owner, and Viewer. The API enforces permissions independently of the UI: viewers can read registers and reports; auditors can manage risks, controls, findings, and evidence; control owners can update assigned controls and findings and manage linked evidence; administrators can manage all records, users, and workspace settings. Only administrators can delete business records. Audit logs capture sign-ins, record changes, evidence downloads, report exports, user administration, and workspace settings changes.
 
 To create the first administrator, set `INITIAL_ADMIN_EMAIL` and a unique `INITIAL_ADMIN_PASSWORD` of at least 12 characters in your local `.env`, then restart the backend. The account is created only if the user table is empty. The password is never stored in source control; later password resets are done by an administrator from User Management. Set `COOKIE_SECURE=true` when serving the app over HTTPS. Local development uses HTTP and therefore defaults this setting to false.
 
 API: `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/status`; administrator-only `GET/POST /api/users`, `GET/PUT/DELETE /api/users/{user_id}`, and `GET/PUT /api/settings`; Admin/Auditor `GET /api/audit-logs`.
+
+## Phase 6: Workflow and Reviews
+
+Controls and findings support owner-facing due dates and reviewer assignment. Control Owners can submit completed assessments or remediated findings for review. The assigned Admin or Auditor can approve a submission or request changes with notes; requested changes return the item to the owner's task queue. The My Tasks page shows assigned work, pending reviews, overdue items, and items due within seven days. In-app task reminders refresh once a minute while the workspace is open.
+
+Owner assignments use the user's full name and must match the Control Owner account name for items to appear in that person's task queue. Phase 7 adds daily email digests for overdue and upcoming work.
+
+API: `GET /api/tasks`, `GET /api/reviewers`, and `POST /api/workflow/{control|finding}/{record_id}/decision`.
+
+## Phase 7: Notifications and Production Readiness
+
+Alembic tracks database revisions. Compose runs `python manage.py migrate` before starting the API, and the same command can be run manually. Create revisions with `python manage.py makemigrations --message "describe the schema change"`; inspect them with `python manage.py showmigrations` and `python manage.py db-current`. The baseline revision safely adopts existing tables and creates missing ones. Restore a database backup to roll back; the baseline and workflow-history revisions intentionally do not drop business data.
+
+The notification worker checks once an hour and sends one daily plain-text digest per active user when email reminders are enabled in Settings. The digest covers overdue and upcoming owned assessments, finding remediation, and assigned reviews. SMTP credentials are read from environment variables and are never returned to the UI. Reminders default to disabled. Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SENDER`, and (if required) `SMTP_USERNAME`/`SMTP_PASSWORD` in `.env`, restart Compose, then enable reminders in Settings. `SMTP_STARTTLS=true` is the default for submission on port 587. Failed messages are recorded and retried on later hourly checks.
+
+Back up the PostgreSQL database before deployment or migrations. In PowerShell, create a local dump with:
+
+```powershell
+New-Item -ItemType Directory -Force backups | Out-Null
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > "backups/opengrc-$stamp.sql"
+```
+
+Keep `backups/` private and outside source control. For a restore, stop the API and notification worker, then pipe a reviewed dump into `psql` in the database container. Validate the restored database before restarting the application. Use a managed secret store, HTTPS reverse proxy, persistent protected database storage, and an external backup destination for shared deployments.

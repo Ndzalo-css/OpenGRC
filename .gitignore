@@ -12,3 +12,4 @@ dist/
 .idea/
 *.log
 backend/uploads/
+backups/

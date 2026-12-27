@@ -11,6 +11,7 @@ ControlType = Literal["Preventive", "Detective", "Corrective"]
 Frequency = Literal["Daily", "Weekly", "Monthly", "Quarterly", "Annual"]
 AssessmentStatus = Literal["Not Assessed", "In Progress", "Assessed"]
 ControlRating = Literal["Effective", "Partially Effective", "Ineffective"]
+ReviewStatus = Literal["Not Submitted", "Pending Review", "Approved", "Changes Requested"]
 
 
 class RiskCreate(BaseModel):
@@ -44,6 +45,10 @@ class ControlCreate(BaseModel):
     frequency: Frequency = "Quarterly"
     assessment_status: AssessmentStatus = "Not Assessed"
     rating: ControlRating | None = None
+    due_date: date | None = None
+    review_status: ReviewStatus = "Not Submitted"
+    reviewer_email: str = Field(default="", max_length=254)
+    review_notes: str = ""
     evidence_description: str = ""
     assessment_notes: str = ""
 
@@ -77,6 +82,9 @@ class FindingCreate(BaseModel):
     owner: str = Field(default="", max_length=120)
     remediation_plan: str = ""
     due_date: date | None = None
+    review_status: ReviewStatus = "Not Submitted"
+    reviewer_email: str = Field(default="", max_length=254)
+    review_notes: str = ""
     control_id: int | None = None
     risk_id: int | None = None
 
@@ -86,6 +94,11 @@ class FindingOut(FindingCreate):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     model_config = ConfigDict(from_attributes=True)
+
+
+class ReviewDecision(BaseModel):
+    decision: Literal["Approved", "Changes Requested"]
+    notes: str = Field(default="", max_length=5000)
 
 
 class EvidenceUpdate(BaseModel):
@@ -156,6 +169,8 @@ class UserOut(BaseModel):
 
 class SettingsUpdate(BaseModel):
     workspace_name: str = Field(min_length=2, max_length=120)
+    email_reminders_enabled: bool = False
+    reminder_days: int = Field(default=7, ge=1, le=30)
 
 
 class AuditLogOut(BaseModel):

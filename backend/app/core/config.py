@@ -8,6 +8,13 @@ class Settings(BaseSettings):
     initial_admin_password: str = ""
     session_ttl_hours: int = 12
     cookie_secure: bool = False
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_sender: str = ""
+    smtp_starttls: bool = True
+    smtp_timeout_seconds: int = 15
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
