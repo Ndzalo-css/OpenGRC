@@ -1,0 +1,168 @@
+import hashlib
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.audit import record_audit
+from app.core.config import settings
+from app.core.security import SESSION_COOKIE, current_user, hash_password, new_session, require_roles, revoke_user_sessions, verify_password
+from app.db.session import get_db
+from app.models import AuditLog, SystemSetting, User, UserSession
+from app.schemas import AuditLogOut, LoginInput, SettingsUpdate, UserCreate, UserOut, UserUpdate
+
+router = APIRouter()
+ADMIN = ("Admin",)
+AUDIT_READ = ("Admin", "Auditor")
+
+
+def public_user(user: User):
+    return UserOut.model_validate(user)
+
+
+def ensure_admin_remains(db: Session, target: User, new_role: str | None = None, new_active: bool | None = None):
+    remains_admin = (new_role or target.role) == "Admin" and (target.is_active if new_active is None else new_active)
+    if target.role == "Admin" and target.is_active and not remains_admin:
+        active_admins = db.scalar(select(func.count(User.id)).where(User.role == "Admin", User.is_active.is_(True))) or 0
+        if active_admins <= 1:
+            raise HTTPException(400, "The last active administrator cannot be removed or deactivated")
+
+
+@router.get("/api/auth/status", tags=["Authentication"])
+def auth_status(db: Session = Depends(get_db)):
+    users_count = db.scalar(select(func.count(User.id))) or 0
+    credentials_configured = bool(settings.initial_admin_email.strip() and settings.initial_admin_password)
+    return {"users_exist": users_count > 0, "initial_admin_configured": credentials_configured, "setup_needed": users_count == 0}
+
+
+@router.post("/api/auth/login", tags=["Authentication"])
+def login(data: LoginInput, response: Response, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email))
+    if user is None or not user.is_active or not verify_password(data.password, user.password_hash):
+        record_audit(db, None, "login_failed", "auth", details=f"Rejected sign-in for {data.email}")
+        db.commit()
+        raise HTTPException(401, "Email or password is incorrect")
+    raw_token, csrf_token = new_session(db, user)
+    record_audit(db, user, "login", "auth", user.id, "Signed in")
+    db.commit()
+    response.set_cookie(
+        SESSION_COOKIE,
+        raw_token,
+        max_age=max(1, settings.session_ttl_hours) * 3600,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path="/api",
+    )
+    return {"user": public_user(user), "csrf_token": csrf_token}
+
+
+@router.get("/api/auth/me", tags=["Authentication"])
+def me(request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    raw_token = request.cookies.get(SESSION_COOKIE, "")
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    session = db.scalar(select(UserSession).where(UserSession.token_hash == token_hash, UserSession.user_id == user.id))
+    if session is None or session.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(401, "Session expired. Sign in again.")
+    return {"user": public_user(user), "csrf_token": session.csrf_token}
+
+
+@router.post("/api/auth/logout", tags=["Authentication"])
+def logout(request: Request, response: Response, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    raw_token = request.cookies.get(SESSION_COOKIE, "")
+    if raw_token:
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        session = db.scalar(select(UserSession).where(UserSession.token_hash == token_hash))
+        if session:
+            db.delete(session)
+    record_audit(db, user, "logout", "auth", user.id, "Signed out")
+    db.commit()
+    response.delete_cookie(SESSION_COOKIE, path="/api", httponly=True, secure=settings.cookie_secure, samesite="lax")
+    return {"status": "signed_out"}
+
+
+@router.get("/api/users", response_model=list[UserOut], tags=["Users"])
+def list_users(db: Session = Depends(get_db), _user: User = Depends(require_roles(*ADMIN))):
+    return db.scalars(select(User).order_by(User.full_name, User.id)).all()
+
+
+@router.post("/api/users", response_model=UserOut, status_code=201, tags=["Users"])
+def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = Depends(require_roles(*ADMIN))):
+    obj = User(email=data.email, full_name=data.full_name.strip(), password_hash=hash_password(data.password), role=data.role, is_active=True)
+    db.add(obj)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "A user with this email already exists") from exc
+    record_audit(db, user, "create", "user", obj.id, f"Created {obj.email} with role {obj.role}")
+    db.commit()
+    db.refresh(obj)
+    return obj
+
+
+@router.put("/api/users/{user_id}", response_model=UserOut, tags=["Users"])
+def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db), actor: User = Depends(require_roles(*ADMIN))):
+    obj = db.get(User, user_id)
+    if obj is None:
+        raise HTTPException(404, "User not found")
+    changes = data.model_dump(exclude_unset=True)
+    ensure_admin_remains(db, obj, changes.get("role"), changes.get("is_active"))
+    if changes.get("full_name") is not None:
+        obj.full_name = changes["full_name"].strip()
+    if changes.get("role") is not None:
+        obj.role = changes["role"]
+    if changes.get("is_active") is not None:
+        obj.is_active = changes["is_active"]
+    if changes.get("password"):
+        obj.password_hash = hash_password(changes["password"])
+    if changes.get("password") or changes.get("is_active") is False:
+        revoke_user_sessions(db, obj.id)
+    details = ", ".join(f"{key} updated" for key in changes if key != "password")
+    if "password" in changes:
+        details = f"{details}, password reset".strip(", ")
+    record_audit(db, actor, "update", "user", obj.id, details or "User updated")
+    db.commit()
+    db.refresh(obj)
+    return obj
+
+
+@router.delete("/api/users/{user_id}", status_code=204, tags=["Users"])
+def delete_user(user_id: int, db: Session = Depends(get_db), actor: User = Depends(require_roles(*ADMIN))):
+    obj = db.get(User, user_id)
+    if obj is None:
+        raise HTTPException(404, "User not found")
+    if obj.id == actor.id:
+        raise HTTPException(400, "You cannot delete your own account")
+    ensure_admin_remains(db, obj, new_active=False)
+    record_audit(db, actor, "delete", "user", obj.id, f"Deleted {obj.email}")
+    db.delete(obj)
+    db.commit()
+
+
+@router.get("/api/settings", tags=["Settings"])
+def get_settings(db: Session = Depends(get_db), _user: User = Depends(require_roles(*ADMIN))):
+    setting = db.get(SystemSetting, "workspace_name")
+    return {"workspace_name": setting.value if setting else "OpenGRC Control Center", "session_ttl_hours": settings.session_ttl_hours, "secure_cookie": settings.cookie_secure}
+
+
+@router.put("/api/settings", tags=["Settings"])
+def update_settings(data: SettingsUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(*ADMIN))):
+    setting = db.get(SystemSetting, "workspace_name")
+    if setting is None:
+        setting = SystemSetting(key="workspace_name", value=data.workspace_name.strip())
+        db.add(setting)
+    else:
+        setting.value = data.workspace_name.strip()
+    record_audit(db, user, "update", "settings", "workspace_name", "Workspace name updated")
+    db.commit()
+    return {"workspace_name": setting.value, "session_ttl_hours": settings.session_ttl_hours, "secure_cookie": settings.cookie_secure}
+
+
+@router.get("/api/audit-logs", response_model=list[AuditLogOut], tags=["Audit Logs"])
+def list_audit_logs(limit: int = 100, offset: int = 0, db: Session = Depends(get_db), _user: User = Depends(require_roles(*AUDIT_READ))):
+    limit = min(max(limit, 1), 500)
+    offset = max(offset, 0)
+    return db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).offset(offset).limit(limit)).all()
