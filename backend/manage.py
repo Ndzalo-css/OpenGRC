@@ -1,4 +1,4 @@
-"""Run project-aware maintenance scripts inside the OpenGRC backend."""
+"""Run project-aware maintenance scripts inside the Khula Control Point backend."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
 from pydantic import ValidationError
 
 from app.core.security import hash_password
+from app.roles import ALL_ROLES, SUPER_ADMIN
 from app.schemas import UserCreate
 
 
@@ -58,7 +59,7 @@ def migrate(revision: str = "head") -> None:
 
     app_main.seed_starter_controls()
     app_main.seed_initial_admin()
-    print(f"OpenGRC database is migrated to {revision}.")
+    print(f"Khula Control Point database is migrated to {revision}.")
 
 
 def make_migration(message: str) -> None:
@@ -84,7 +85,7 @@ def create_user(role: str, email: str | None = None, full_name: str | None = Non
 
     from app.audit import record_audit
     from app.db.session import SessionLocal
-    from app.models import User
+    from app.models import Organization, User
 
     email = (email or input("Email: ")).strip()
     full_name = (full_name or input("Full name: ")).strip()
@@ -103,7 +104,11 @@ def create_user(role: str, email: str | None = None, full_name: str | None = Non
         existing = db.scalar(select(User.id).where(User.email == values.email))
         if existing is not None:
             raise SystemExit(f"A user with {values.email} already exists.")
+        organization_id = db.scalar(select(Organization.id).order_by(Organization.id).limit(1))
+        if organization_id is None:
+            raise SystemExit("Run the database migrations to create an organisation first.")
         user = User(
+            organization_id=organization_id,
             email=values.email,
             full_name=values.full_name,
             password_hash=hash_password(values.password),
@@ -126,7 +131,7 @@ def send_reminders() -> None:
 
 
 def notification_worker(interval: int) -> None:
-    print(f"OpenGRC reminder worker started; checking every {interval} seconds.", flush=True)
+    print(f"Khula Control Point reminder worker started; checking every {interval} seconds.", flush=True)
     while True:
         try:
             send_reminders()
@@ -151,12 +156,12 @@ def run_script(script_name: str, script_args: list[str]) -> None:
 
 def open_shell() -> None:
     context = load_project()
-    print("OpenGRC backend shell. Use SessionLocal() for database sessions; exit() to close.")
+    print("Khula Control Point backend shell. Use SessionLocal() for database sessions; exit() to close.")
     code.interact(local=context)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="OpenGRC backend management commands")
+    parser = argparse.ArgumentParser(description="Khula Control Point backend management commands")
     commands = parser.add_subparsers(dest="command", required=True)
     migrate_parser = commands.add_parser("migrate", help="Apply versioned database migrations")
     migrate_parser.add_argument("revision", nargs="?", default="head", help="Migration target (default: head)")
@@ -164,14 +169,14 @@ def main() -> None:
     revision_parser.add_argument("--message", "-m", required=True, help="Short migration description")
     commands.add_parser("showmigrations", help="List database migration revisions")
     commands.add_parser("db-current", help="Show the current database migration revision")
-    commands.add_parser("shell", help="Open an interactive shell with OpenGRC models loaded")
-    superuser_parser = commands.add_parser("createsuperuser", help="Interactively create an Admin account")
+    commands.add_parser("shell", help="Open an interactive shell with Khula Control Point models loaded")
+    superuser_parser = commands.add_parser("createsuperuser", help="Interactively create a Super Administrator account")
     superuser_parser.add_argument("--email")
     superuser_parser.add_argument("--name", dest="full_name")
     user_parser = commands.add_parser("createuser", help="Interactively create a user account")
     user_parser.add_argument("--email")
     user_parser.add_argument("--name", dest="full_name")
-    user_parser.add_argument("--role", choices=("Admin", "Auditor", "Control Owner", "Viewer"), default="Viewer")
+    user_parser.add_argument("--role", choices=ALL_ROLES, default="Read-Only / External Auditor")
     commands.add_parser("send-reminders", help="Send the current due-work email digest once")
     worker_parser = commands.add_parser("notification-worker", help="Run scheduled email reminders continuously")
     worker_parser.add_argument("--interval", type=int, default=3600, help="Seconds between reminder checks")
@@ -189,7 +194,7 @@ def main() -> None:
     elif args.command == "db-current":
         show_migrations(current=True)
     elif args.command == "createsuperuser":
-        create_user("Admin", args.email, args.full_name)
+        create_user(SUPER_ADMIN, args.email, args.full_name)
     elif args.command == "createuser":
         create_user(args.role, args.email, args.full_name)
     elif args.command == "shell":

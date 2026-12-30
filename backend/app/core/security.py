@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import get_db
-from app.models import User, UserSession
+from app.models import Organization, User, UserSession
 
 SESSION_COOKIE = "opengrc_session"
 SESSION_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -63,12 +63,15 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
         db.delete(session)
         db.commit()
         raise HTTPException(status_code=401, detail="Account is inactive")
+    organization = db.get(Organization, user.organization_id)
+    if organization is None or not organization.is_active:
+        raise HTTPException(status_code=403, detail="Organisation is inactive")
     return user
 
 
 def require_roles(*roles: str) -> Callable:
     def dependency(user: User = Depends(current_user)) -> User:
-        if user.role not in roles:
+        if not user.has_any_role(roles):
             raise HTTPException(status_code=403, detail="Your role does not allow this action")
         return user
     return dependency

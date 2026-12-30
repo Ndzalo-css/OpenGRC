@@ -1,6 +1,6 @@
-# OpenGRC
+# Khula Control Point
 
-An open-source Governance, Risk & Compliance toolkit. OpenGRC is a development GRC workspace with a React dashboard, a FastAPI backend, PostgreSQL storage, and role-based workflows for risks, controls, findings, evidence, and reviews.
+Khula Control Point is a Governance, Risk & Compliance workspace with a React dashboard, a FastAPI backend, PostgreSQL storage, and role-based workflows for risks, controls, findings, evidence, and reviews.
 
 ## Current status
 
@@ -11,13 +11,18 @@ See [USER_GUIDE.md](USER_GUIDE.md) for instructions for everyday users and admin
 - [x] PostgreSQL service and database health check
 - [x] React + Vite light dashboard shell
 - [x] Authentication and user roles
+- [x] Organisation-aware record storage and department scoping
+- [x] Scoped user access grants with allow, deny, and expiry
 - [x] ITGC/control register
 - [x] Risk register (CRUD, scoring and filtering)
 - [x] Evidence management
+- [x] In-app Word and PDF editing with shared collaboration
 - [x] Audit findings and remediation
 - [x] Reporting
 - [x] Workflow tasks, due reminders, and review approvals
 - [x] Versioned database migrations and scheduled email reminders
+
+The database seeds a `KHULA` organisation and attaches users, departments, GRC records, evidence, and audit logs to it. The application currently runs in a single organisation context; the organisation keys and organisation-scoped department/reference uniqueness provide a foundation for future multi-organisation operation. See the Organisation and department access section in [USER_GUIDE.md](USER_GUIDE.md) for managing access exceptions.
 
 ## Requirements (Windows)
 
@@ -41,6 +46,7 @@ When the containers are ready:
 - Frontend: http://localhost:5173
 - API documentation: http://localhost:8000/docs
 - API health: http://localhost:8000/api/health
+- Shared Word/PDF editor: available from the Evidence page (ONLYOFFICE Docs on port 8082)
 
 Stop the application:
 
@@ -50,7 +56,7 @@ docker compose down
 
 ## Run backend scripts
 
-Put project scripts in `backend/scripts/`. The backend management runner loads OpenGRC's settings, database, and models before running a script:
+Put project scripts in `backend/scripts/`. The backend management runner loads Khula Control Point's settings, database, and models before running a script:
 
 ```powershell
 docker compose exec backend python manage.py run scripts/list_controls.py
@@ -112,26 +118,26 @@ npm run dev
 
 ```text
 OpenGRC/
-├── backend/
-│   ├── app/
-│   │   ├── core/config.py
-│   │   ├── db/session.py
-│   │   └── main.py
-│   ├── Dockerfile
-│   └── requirements.txt
-├── frontend/
-│   ├── src/
-│   │   ├── App.jsx
-│   │   ├── main.jsx
-│   │   └── styles.css
-│   ├── Dockerfile
-│   ├── index.html
-│   ├── package.json
-│   └── vite.config.js
-├── .env.example
-├── .gitignore
-├── docker-compose.yml
-└── LICENSE
+â”œâ”€â”€ backend/
+â”‚   â”œâ”€â”€ app/
+â”‚   â”‚   â”œâ”€â”€ core/config.py
+â”‚   â”‚   â”œâ”€â”€ db/session.py
+â”‚   â”‚   â””â”€â”€ main.py
+â”‚   â”œâ”€â”€ Dockerfile
+â”‚   â””â”€â”€ requirements.txt
+â”œâ”€â”€ frontend/
+â”‚   â”œâ”€â”€ src/
+â”‚   â”‚   â”œâ”€â”€ App.jsx
+â”‚   â”‚   â”œâ”€â”€ main.jsx
+â”‚   â”‚   â””â”€â”€ styles.css
+â”‚   â”œâ”€â”€ Dockerfile
+â”‚   â”œâ”€â”€ index.html
+â”‚   â”œâ”€â”€ package.json
+â”‚   â””â”€â”€ vite.config.js
+â”œâ”€â”€ .env.example
+â”œâ”€â”€ .gitignore
+â”œâ”€â”€ docker-compose.yml
+â””â”€â”€ LICENSE
 ```
 
 ## Security notes
@@ -149,7 +155,7 @@ MIT. See `LICENSE`.
 
 ## Phase 2: Risk Register
 
-The risk register supports create, read, update and delete operations, text search and status filtering. Inherent score is likelihood × impact on a 1–5 scale. Default bands: Low (1–5), Medium (6–11), High (12–19), Critical (20–25). Confirm these thresholds against your organisation's approved risk methodology before operational use.
+The risk register supports create, read, update and delete operations, text search and status filtering. Inherent score is likelihood Ã— impact on a 1â€“5 scale. Default bands: Very low (1â€“4), Low (5â€“9), Medium (10â€“14), High (15â€“19), Very high (20â€“25). Confirm these thresholds against your organisation's approved risk methodology before operational use.
 
 API: `GET/POST /api/risks`, `GET/PUT/DELETE /api/risks/{risk_id}`.
 
@@ -165,7 +171,7 @@ API: `GET/POST /api/controls`, `GET/PUT/DELETE /api/controls/{control_id}`.
 
 ## Phase 4: Evidence, Findings, and Reporting
 
-Audit findings support unique references, severity, status, owners, due dates, remediation plans, and links to controls or risks. Evidence records support file upload, metadata editing, download, deletion, and links to controls or findings. Uploads are limited to 20 MB and common document, spreadsheet, presentation, image, CSV, and text file types. Files are stored in the local `backend/uploads` directory, which is excluded from Git.
+Audit findings support unique references, severity, status, owners, due dates, remediation plans, and links to controls or risks. Evidence records support file upload, metadata editing, download, deletion, and links to controls or findings. Uploads are limited to 20 MB and common document, spreadsheet, presentation, image, CSV, and text file types. Word (`.docx`) and PDF evidence can be edited in the embedded ONLYOFFICE Docs service, with co-editing and saved file versions. Files are stored in the local `backend/uploads` directory, which is excluded from Git.
 
 The Reports page summarizes live risk, control, finding, and evidence counts. CSV exports are available for each register; evidence exports include file metadata, not the file contents.
 
@@ -173,7 +179,7 @@ API: `GET/POST /api/findings`, `GET/PUT/DELETE /api/findings/{finding_id}`; `GET
 
 ## Phase 5: Authentication and Access Control
 
-OpenGRC uses database-backed sessions in an HttpOnly, SameSite=Lax cookie, with CSRF tokens required for state-changing requests. Passwords are stored as scrypt hashes. Roles are Admin, Auditor, Control Owner, and Viewer. The API enforces permissions independently of the UI: viewers can read registers and reports; auditors can manage risks, controls, findings, and evidence; control owners can update assigned controls and findings and manage linked evidence; administrators can manage all records, users, and workspace settings. Only administrators can delete business records. Audit logs capture sign-ins, record changes, evidence downloads, report exports, user administration, and workspace settings changes.
+Khula Control Point uses database-backed sessions in an HttpOnly, SameSite=Lax cookie, with CSRF tokens required for state-changing requests. Passwords are stored as scrypt hashes. Roles are Admin, Auditor, Control Owner, and Viewer. The API enforces permissions independently of the UI: viewers can read registers and reports; auditors can manage risks, controls, findings, and evidence; control owners can update assigned controls and findings and manage linked evidence; administrators can manage all records, users, and workspace settings. Only administrators can delete business records. Audit logs capture sign-ins, record changes, evidence downloads, report exports, user administration, and workspace settings changes.
 
 To create the first administrator, set `INITIAL_ADMIN_EMAIL` and a unique `INITIAL_ADMIN_PASSWORD` of at least 12 characters in your local `.env`, then restart the backend. The account is created only if the user table is empty. The password is never stored in source control; later password resets are done by an administrator from User Management. Set `COOKIE_SECURE=true` when serving the app over HTTPS. Local development uses HTTP and therefore defaults this setting to false.
 

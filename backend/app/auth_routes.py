@@ -10,24 +10,48 @@ from app.audit import record_audit
 from app.core.config import settings
 from app.core.security import SESSION_COOKIE, current_user, hash_password, new_session, require_roles, revoke_user_sessions, verify_password
 from app.db.session import get_db
-from app.models import AuditLog, NotificationDelivery, SystemSetting, User, UserSession
+from app.models import AuditLog, Department, NotificationDelivery, SystemSetting, User, UserSession
+from app.roles import DEPARTMENT_MANAGER, GRC_MANAGER, INTERNAL_AUDITOR, RISK_APPROVER, SUPER_ADMIN
 from app.schemas import AuditLogOut, LoginInput, SettingsUpdate, UserCreate, UserOut, UserUpdate
 
 router = APIRouter()
-ADMIN = ("Admin",)
-AUDIT_READ = ("Admin", "Auditor")
+ADMIN = (SUPER_ADMIN, GRC_MANAGER)
+SYSTEM_ADMIN = (SUPER_ADMIN,)
+AUDIT_READ = (SUPER_ADMIN, GRC_MANAGER, INTERNAL_AUDITOR, RISK_APPROVER)
 
 
 def public_user(user: User):
     return UserOut.model_validate(user)
 
 
-def ensure_admin_remains(db: Session, target: User, new_role: str | None = None, new_active: bool | None = None):
-    remains_admin = (new_role or target.role) == "Admin" and (target.is_active if new_active is None else new_active)
-    if target.role == "Admin" and target.is_active and not remains_admin:
-        active_admins = db.scalar(select(func.count(User.id)).where(User.role == "Admin", User.is_active.is_(True))) or 0
+def ensure_admin_remains(db: Session, target: User, new_roles: list[str] | None = None, new_active: bool | None = None):
+    next_roles = new_roles if new_roles is not None else target.effective_roles
+    remains_admin = SUPER_ADMIN in next_roles and (target.is_active if new_active is None else new_active)
+    if target.has_role(SUPER_ADMIN) and target.is_active and not remains_admin:
+        active_admins = sum(person.has_role(SUPER_ADMIN) for person in db.scalars(select(User).where(User.is_active.is_(True))).all())
         if active_admins <= 1:
             raise HTTPException(400, "The last active administrator cannot be removed or deactivated")
+
+
+def validate_user_manager(db: Session, manager_user_id: int | None, target_user_id: int | None = None):
+    if manager_user_id is None:
+        return
+    if manager_user_id == target_user_id:
+        raise HTTPException(400, "A user cannot be their own reporting manager")
+    manager = db.get(User, manager_user_id)
+    if manager is None or not manager.is_active:
+        raise HTTPException(400, "Select an active user as the reporting manager")
+
+
+def assign_departments(db: Session, user: User, department_ids: list[int], roles: list[str]):
+    ids = set(department_ids)
+    departments = db.scalars(select(Department).where(Department.id.in_(ids), Department.organization_id == user.organization_id, Department.is_active.is_(True))).all() if ids else []
+    if len(departments) != len(ids):
+        raise HTTPException(422, "Choose active departments")
+    if DEPARTMENT_MANAGER in roles and not departments:
+        raise HTTPException(422, "Department Managers must be assigned to at least one department")
+    user.departments = departments
+    user.department = ", ".join(item.name for item in sorted(departments, key=lambda item: item.name.casefold()))[:120] or None
 
 
 @router.get("/api/auth/status", tags=["Authentication"])
@@ -85,19 +109,25 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db), 
 
 @router.get("/api/users", response_model=list[UserOut], tags=["Users"])
 def list_users(db: Session = Depends(get_db), _user: User = Depends(require_roles(*ADMIN))):
-    return db.scalars(select(User).order_by(User.full_name, User.id)).all()
+    return db.scalars(select(User).where(User.organization_id == _user.organization_id).order_by(User.full_name, User.id)).all()
 
 
 @router.post("/api/users", response_model=UserOut, status_code=201, tags=["Users"])
 def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = Depends(require_roles(*ADMIN))):
-    obj = User(email=data.email, full_name=data.full_name.strip(), password_hash=hash_password(data.password), role=data.role, is_active=True)
+    validate_user_manager(db, data.manager_user_id)
+    if data.manager_user_id and db.get(User, data.manager_user_id).organization_id != user.organization_id:
+        raise HTTPException(422, "The reporting manager must belong to this organisation")
+    profile = {key: (getattr(data, key) or "").strip() or None for key in ("job_title", "department", "employee_id", "phone", "office_location")}
+    roles = data.roles or [data.role]
+    obj = User(organization_id=user.organization_id, email=data.email, full_name=data.full_name.strip(), password_hash=hash_password(data.password), role=data.role or roles[0], roles=roles, is_active=True, manager_user_id=data.manager_user_id, **profile)
+    assign_departments(db, obj, data.department_ids, roles)
     db.add(obj)
     try:
         db.flush()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "A user with this email already exists") from exc
-    record_audit(db, user, "create", "user", obj.id, f"Created {obj.email} with role {obj.role}")
+    record_audit(db, user, "create", "user", obj.id, f"Created {obj.email} with roles {', '.join(obj.effective_roles)}")
     db.commit()
     db.refresh(obj)
     return obj
@@ -108,12 +138,28 @@ def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db), a
     obj = db.get(User, user_id)
     if obj is None:
         raise HTTPException(404, "User not found")
+    if obj.organization_id != actor.organization_id:
+        raise HTTPException(404, "User not found")
     changes = data.model_dump(exclude_unset=True)
-    ensure_admin_remains(db, obj, changes.get("role"), changes.get("is_active"))
+    next_roles = changes.get("roles") if "roles" in changes else ([changes["role"]] if changes.get("role") else None)
+    ensure_admin_remains(db, obj, next_roles, changes.get("is_active"))
+    if "manager_user_id" in changes:
+        validate_user_manager(db, changes["manager_user_id"], obj.id)
+        if changes["manager_user_id"] and db.get(User, changes["manager_user_id"]).organization_id != actor.organization_id:
+            raise HTTPException(422, "The reporting manager must belong to this organisation")
     if changes.get("full_name") is not None:
         obj.full_name = changes["full_name"].strip()
-    if changes.get("role") is not None:
-        obj.role = changes["role"]
+    for key in ("job_title", "department", "employee_id", "phone", "office_location"):
+        if key in changes:
+            obj_value = changes[key]
+            setattr(obj, key, (obj_value or "").strip() or None)
+    if "manager_user_id" in changes:
+        obj.manager_user_id = changes["manager_user_id"]
+    if next_roles is not None:
+        obj.roles = list(dict.fromkeys(next_roles))
+        obj.role = SUPER_ADMIN if SUPER_ADMIN in obj.roles else obj.roles[0]
+    if "department_ids" in changes or next_roles is not None:
+        assign_departments(db, obj, changes.get("department_ids", [department.id for department in obj.departments]), obj.effective_roles)
     if changes.get("is_active") is not None:
         obj.is_active = changes["is_active"]
     if changes.get("password"):
@@ -134,6 +180,8 @@ def delete_user(user_id: int, db: Session = Depends(get_db), actor: User = Depen
     obj = db.get(User, user_id)
     if obj is None:
         raise HTTPException(404, "User not found")
+    if obj.organization_id != actor.organization_id:
+        raise HTTPException(404, "User not found")
     if obj.id == actor.id:
         raise HTTPException(400, "You cannot delete your own account")
     ensure_admin_remains(db, obj, new_active=False)
@@ -143,13 +191,13 @@ def delete_user(user_id: int, db: Session = Depends(get_db), actor: User = Depen
 
 
 @router.get("/api/settings", tags=["Settings"])
-def get_settings(db: Session = Depends(get_db), _user: User = Depends(require_roles(*ADMIN))):
+def get_settings(db: Session = Depends(get_db), _user: User = Depends(require_roles(*SYSTEM_ADMIN))):
     setting = db.get(SystemSetting, "workspace_name")
     reminders = db.get(SystemSetting, "email_reminders_enabled")
     reminder_days = db.get(SystemSetting, "reminder_days")
     recent_deliveries = db.execute(select(NotificationDelivery, User.email).join(User, User.id == NotificationDelivery.user_id).order_by(NotificationDelivery.delivery_date.desc(), NotificationDelivery.id.desc()).limit(10)).all()
     return {
-        "workspace_name": setting.value if setting else "OpenGRC Control Center",
+        "workspace_name": setting.value if setting else "Khula Control Point",
         "session_ttl_hours": settings.session_ttl_hours,
         "secure_cookie": settings.cookie_secure,
         "email_reminders_enabled": reminders.value.lower() == "true" if reminders else False,
@@ -161,7 +209,7 @@ def get_settings(db: Session = Depends(get_db), _user: User = Depends(require_ro
 
 
 @router.put("/api/settings", tags=["Settings"])
-def update_settings(data: SettingsUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(*ADMIN))):
+def update_settings(data: SettingsUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(*SYSTEM_ADMIN))):
     if data.email_reminders_enabled and not (settings.smtp_host.strip() and settings.smtp_sender.strip()):
         raise HTTPException(400, "Configure SMTP_HOST and SMTP_SENDER in the server environment before enabling email reminders")
     setting = db.get(SystemSetting, "workspace_name")
@@ -194,4 +242,4 @@ def update_settings(data: SettingsUpdate, db: Session = Depends(get_db), user: U
 def list_audit_logs(limit: int = 100, offset: int = 0, db: Session = Depends(get_db), _user: User = Depends(require_roles(*AUDIT_READ))):
     limit = min(max(limit, 1), 500)
     offset = max(offset, 0)
-    return db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).offset(offset).limit(limit)).all()
+    return db.scalars(select(AuditLog).where(AuditLog.organization_id == _user.organization_id).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).offset(offset).limit(limit)).all()

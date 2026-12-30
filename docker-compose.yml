@@ -30,6 +30,9 @@ services:
       SMTP_SENDER: ${SMTP_SENDER:-}
       SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
       SMTP_TIMEOUT_SECONDS: ${SMTP_TIMEOUT_SECONDS:-15}
+      ONLYOFFICE_PUBLIC_URL: ${ONLYOFFICE_PUBLIC_URL:-http://localhost:8082}
+      ONLYOFFICE_JWT_SECRET: ${ONLYOFFICE_JWT_SECRET:-opengrc-local-onlyoffice-secret-change-me}
+      APP_PUBLIC_URL: ${OPENGRC_INTERNAL_URL:-http://backend:8000}
     depends_on:
       db:
         condition: service_healthy
@@ -77,5 +80,20 @@ services:
       - /app/node_modules
     restart: unless-stopped
 
+  onlyoffice:
+    image: onlyoffice/documentserver:9.4.0
+    environment:
+      JWT_ENABLED: "true"
+      JWT_SECRET: ${ONLYOFFICE_JWT_SECRET:-opengrc-local-onlyoffice-secret-change-me}
+      JWT_HEADER: Authorization
+    ports:
+      - "8082:80"
+    volumes:
+      - opengrc_onlyoffice_data:/var/www/onlyoffice/Data
+      - opengrc_onlyoffice_logs:/var/log/onlyoffice
+    restart: unless-stopped
+
 volumes:
   opengrc_postgres_data:
+  opengrc_onlyoffice_data:
+  opengrc_onlyoffice_logs:

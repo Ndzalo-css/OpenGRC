@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.audit import record_audit
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models import Control, Finding, NotificationDelivery, SystemSetting, User
+from app.models import Control, Finding, FindingAction, NotificationDelivery, Risk, RiskMilestone, SystemSetting, User
 
 
 def _send_email(recipient: str, subject: str, body: str) -> None:
@@ -42,6 +42,9 @@ def send_due_reminders() -> dict[str, int | bool]:
         users = db.scalars(select(User).where(User.is_active.is_(True))).all()
         controls = db.scalars(select(Control).where(Control.due_date.is_not(None), Control.due_date <= cutoff)).all()
         findings = db.scalars(select(Finding).where(Finding.due_date.is_not(None), Finding.due_date <= cutoff)).all()
+        actions = db.scalars(select(FindingAction).where(FindingAction.due_date.is_not(None), FindingAction.due_date <= cutoff, FindingAction.status != "Complete")).all()
+        milestones = db.scalars(select(RiskMilestone).where(RiskMilestone.due_date.is_not(None), RiskMilestone.due_date <= cutoff, RiskMilestone.status != "Complete")).all()
+        risks = db.scalars(select(Risk).where(Risk.reassessment_date.is_not(None), Risk.reassessment_date <= cutoff, Risk.status != "Closed")).all()
         tasks_by_user: dict[int, list[tuple[str, str, date, str]]] = {}
 
         def add_task(user_id: int, reference: str, title: str, due_date: date, kind: str):
@@ -61,13 +64,30 @@ def send_due_reminders() -> dict[str, int | bool]:
 
         for finding in findings:
             if finding.status not in ("Remediated", "Closed") and finding.review_status != "Pending Review":
-                owner = users_by_name.get(finding.owner.strip().casefold())
-                if owner and finding.due_date:
-                    add_task(owner.id, finding.reference, finding.title, finding.due_date, "Finding remediation")
+                assigned_users = [assignment.user for assignment in finding.assignments if assignment.user and assignment.user.is_active]
+                if not assigned_users:
+                    owner = users_by_name.get(finding.owner.strip().casefold())
+                    assigned_users = [owner] if owner else []
+                for owner in assigned_users:
+                    if finding.due_date:
+                        add_task(owner.id, finding.reference, finding.title, finding.due_date, "Finding remediation")
             if finding.review_status == "Pending Review":
                 reviewer = users_by_email.get(finding.reviewer_email.casefold())
                 if reviewer and finding.due_date:
                     add_task(reviewer.id, finding.reference, finding.title, finding.due_date, "Finding review")
+
+        findings_by_id = {finding.id: finding for finding in db.scalars(select(Finding)).all()}
+        for action in actions:
+            if action.owner_user_id and action.owner_user_id in {user.id for user in users}:
+                finding = findings_by_id.get(action.finding_id)
+                if finding:
+                    add_task(action.owner_user_id, finding.reference, action.title, action.due_date, "Finding action")
+        for milestone in milestones:
+            if milestone.owner_user_id and milestone.due_date:
+                add_task(milestone.owner_user_id, f"RISK-{milestone.risk_id:03d}", milestone.title, milestone.due_date, "Risk treatment milestone")
+        for risk in risks:
+            if risk.owner_user_id and risk.reassessment_date:
+                add_task(risk.owner_user_id, f"RISK-{risk.id:03d}", risk.title, risk.reassessment_date, "Risk reassessment")
 
         sent = failed = skipped = 0
         for user_id, tasks in tasks_by_user.items():
@@ -88,9 +108,9 @@ def send_due_reminders() -> dict[str, int | bool]:
             for reference, title, due_date, kind in sorted(tasks, key=lambda task: task[2]):
                 urgency = "OVERDUE" if due_date < today else "Due today" if due_date == today else "Due soon"
                 rows.append(f"- {reference}: {title} ({kind}) — {urgency}; due {due_date.isoformat()}")
-            body = "OpenGRC reminder\n\nYour assigned GRC work needs attention:\n\n" + "\n".join(rows) + "\n\nSign in to OpenGRC to review your task queue."
+            body = "Khula Control Point reminder\n\nYour assigned GRC work needs attention:\n\n" + "\n".join(rows) + "\n\nSign in to Khula Control Point to review your task queue."
             try:
-                _send_email(user.email, f"OpenGRC: {len(tasks)} item(s) need attention", body)
+                _send_email(user.email, f"Khula Control Point: {len(tasks)} item(s) need attention", body)
             except Exception as exc:
                 delivery.status = "Failed"
                 delivery.last_error = str(exc)[:1000]

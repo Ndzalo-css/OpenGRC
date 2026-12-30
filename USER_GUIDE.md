@@ -1,8 +1,8 @@
-# OpenGRC User Guide
+# Khula Control Point User Guide
 
-This guide explains how to use OpenGRC to manage risks, IT controls, audit findings, evidence, and reviews.
+This guide explains how to use Khula Control Point to manage risks, IT controls, audit findings, evidence, and reviews.
 
-## Start OpenGRC
+## Start Khula Control Point
 
 From the project folder, start the application:
 
@@ -24,12 +24,27 @@ Enter your name, email, and a password of at least 12 characters. Password entry
 
 | Role | What you can do |
 | --- | --- |
-| **Admin** | Manage users and settings, maintain all registers, review submissions, and view audit logs. |
-| **Auditor** | Maintain risks, controls, findings, and evidence; review items assigned to you; view audit logs. |
-| **Control Owner** | Update controls and findings assigned to you, upload linked evidence, and submit completed work for review. |
-| **Viewer** | Read the registers and reports. |
+| **Super Administrator** | Manage users, organisation access, settings, records, and audit logs. |
+| **GRC Manager** | Oversee organisation-wide GRC records, departments, users, reviews, and access grants. |
+| **Department Manager** | Manage GRC records within assigned departments. |
+| **Risk Manager / Risk Officer** | Maintain risks and treatment plans in assigned departments. |
+| **Compliance Officer** | Maintain controls and compliance evidence in assigned departments. |
+| **Internal Auditor** | Manage audits, controls, findings, evidence, and reviews across the organisation. |
+| **Control Owner** | Update assigned controls, upload evidence, and respond to assigned findings. |
+| **Remediation Owner** | Update assigned remediation actions and evidence. |
+| **Risk / Compliance Approver** | Review assigned assessments and approvals. |
+| **Executive / Management** | Read organisation-wide dashboards and reports. |
+| **Read-Only / External Auditor** | Read authorised registers, findings, evidence, and reports. |
 
-Admins can create accounts from **Users**. Assign each account the role that matches its responsibilities.
+An account can hold multiple roles and belong to multiple departments. The standard roles are Super Administrator, GRC Manager, Department Manager, Risk Manager / Risk Officer, Compliance Officer, Internal Auditor, Control Owner, Remediation Owner, Risk / Compliance Approver, Executive / Management, and Read-Only / External Auditor.
+
+## Organisation and department access
+
+The workspace starts with the **KHULA Control Point** organisation. Super Administrators and GRC Managers can update its name, code, legal name, and description from **Organisation**. Users, departments, risks, controls, findings, evidence, and audit logs are stored with an organisation ID. The current UI operates in one organisation context.
+
+GRC Managers and Super Administrators can add departments and manage user membership from **Departments** and **Users**. A user may belong to more than one department. Department Managers see records for their assigned departments; record owners can see records assigned to them. GRC Managers, Super Administrators, Internal Auditors, and Executives have organisation-wide read visibility. Record creation and updates still follow the selected role and department scope.
+
+Use **Access grants** for a specific exception. Choose a user, permission, scope (organisation, department, or one record), and allow or deny. A deny overrides the user’s normal access for that permission. Grants can expire and can be revoked from the same page. The grant history records who created or revoked each rule.
 
 ## Dashboard
 
@@ -42,28 +57,32 @@ Some metrics show a dash until there is enough assessment or finding history to 
 Admins and Auditors can:
 
 1. Open **Risk register** and choose **Add risk**.
-2. Enter a title, category, owner, likelihood, impact, and treatment.
+2. Enter a title, category, likelihood, impact, and treatment, then select an active **Control Owner** account as the risk owner.
 3. Save the record. Open an existing risk to edit it; use the search box and status filter to find records.
 
-The inherent score is likelihood multiplied by impact. Confirm the rating bands with your organisation’s approved risk method before relying on them.
+The risk owner is linked to their user account, so the same person can own risks and controls. Record residual likelihood and impact after treatment, set a reassessment date, and add owned treatment milestones with their own due dates. Choosing **Accept** requires an Admin or Auditor reviewer; the acceptance appears in their task list and must be approved.
+
+The inherent and residual scores are likelihood multiplied by impact. The Risk register matrix plots inherent likelihood against impact; select a cell or a severity in the legend to filter the register. Each row shows both inherent and residual scores and bands. Defaults are Very low (1â€“4), Low (5â€“9), Medium (10â€“14), High (15â€“19), and Very high (20â€“25). Confirm these thresholds with your organisation's approved risk method before relying on them.
 
 ## ITGC controls
 
 The starter controls (AC-001, AC-002, CM-001, CM-002, IT-001, and IT-002) are examples. Review and tailor them before using them as organisational controls.
 
-Admins and Auditors can add or edit controls. Set the control owner, due date, and an active Admin or Auditor as reviewer. **The owner name must match the full name on that person’s user account** for the control to appear in their task list.
+Admins and Auditors can add or edit controls. Set the control owner, due date, and an active Admin or Auditor as reviewer. **The owner name must match the full name on that personâ€™s user account** for the control to appear in their task list.
 
 A Control Owner opens **ITGC controls**, edits an assigned control, records assessment notes and evidence, and selects **Assessed** with an effectiveness rating. Saving a completed assessment submits it for review. The assigned reviewer can approve it or request changes.
 
 ## Audit findings
 
-Admins and Auditors create findings with a unique reference such as `AF-001`. Add the finding owner, due date, remediation plan, and reviewer. Use the same exact-name rule as control assignments.
+Admins and Auditors create findings with a unique reference such as `AF-001`. Record the audit source and period, observation, criteria, cause, impact, recommendation, and management response. Link as many risks and controls as apply. Attach the original auditor report and assign the finding to multiple active Control Owner accounts. Saving the finding publishes it to those staff members' workspaces and tasks. The original report remains an attachment; the shared response document is edited in Khula Control Point.
 
-The Control Owner updates the remediation plan and status. When the work is complete, set the status to **Remediated** and save to submit it for review. The reviewer can approve it, which closes the finding, or request changes, which returns it to **In Progress**.
+Assigned Control Owners can edit the shared response document and remediation plan, create remediation actions with individual owners and due dates, update action status, and attach supporting evidence. The document autosaves and syncs with other open sessions. If two people edit at once, Khula Control Point detects a version conflict and lets the user load the latest text or keep their draft. Document versions identify the editor and time; older versions can be restored as a new version. When work is marked **Remediated**, the reviewer signs off against the submitted document version. Approval closes the finding; requested changes return it to **In Progress**.
+
+Open **Reports** and choose **Open audit pack** for a print-ready findings report with responses, actions, links, evidence, and review status. Use the browser print dialog to print it or save it as PDF.
 
 ## My Tasks and reviews
 
-Open **My Tasks** to see your assigned assessments, remediation work, and reviews. Items that are overdue or due within the configured reminder period are marked. The task list refreshes while OpenGRC is open.
+Open **My Tasks** to see your assigned assessments, remediation work, and reviews. Items that are overdue or due within the configured reminder period are marked. The task list refreshes while Khula Control Point is open.
 
 For a review task, choose **Approve** or **Request changes**. Add notes when requesting changes so the owner knows what to address. An Admin can see all pending reviews; Auditors see reviews assigned to them.
 
@@ -71,7 +90,11 @@ For a review task, choose **Approve** or **Request changes**. Add notes when req
 
 Open **Evidence** to upload supporting files and link them to a control or finding. The current upload limit is 20 MB. Supported file types include PDF, text, CSV, PNG/JPG, DOCX, XLSX, and PPTX. Use a clear title and description so reviewers can understand what the file supports.
 
+For an attached Word (`.docx`) or PDF report, choose **Edit in Khula Control Point** to open the document editor. Assigned Control Owners, Auditors, and Admins can edit together in real time. Saves return to the evidence record; the original upload and each saved version remain available in the editor's version list. Other evidence formats remain downloadable attachments.
+
 Evidence files are stored in the backend upload directory. Keep access to the host and its backups restricted because evidence may contain sensitive information.
+
+The editor runs as the ONLYOFFICE Docs service on port `8082`. For a deployment beyond a local machine, set `ONLYOFFICE_PUBLIC_URL` to the address browsers can reach, `OPENGRC_INTERNAL_URL` to the backend address ONLYOFFICE can reach, and `ONLYOFFICE_JWT_SECRET` to the same long random value used by the Docs service. Use HTTPS for both public services.
 
 ## Reports and audit logs
 
@@ -112,7 +135,7 @@ In **Settings**, an Admin can set the workspace name, view session settings, and
 
 - **The page does not load:** check that Docker Desktop is running, then run `docker compose ps` from the project folder.
 - **The API or database is unavailable:** check `docker compose logs backend` and `docker compose logs db`.
-- **A task is missing:** verify the record owner exactly matches the full name on the user account, and check the record’s status and due date.
+- **A task is missing:** verify the record owner exactly matches the full name on the user account, and check the recordâ€™s status and due date.
 - **Email reminders cannot be enabled:** confirm that `SMTP_HOST` and `SMTP_SENDER` are set in `.env`, then restart Compose.
 - **You cannot edit a record:** your role may not have permission; ask an Admin to check your account role and record assignment.
 
