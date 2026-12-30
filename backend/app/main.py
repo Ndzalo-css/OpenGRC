@@ -210,7 +210,7 @@ def seed_initial_admin():
         organization_id = db.scalar(select(Organization.id).order_by(Organization.id).limit(1))
         if organization_id is None:
             raise RuntimeError("Create an organisation before configuring the initial administrator")
-        user = User(organization_id=organization_id, email=email, full_name="Workspace Admin", password_hash=hash_password(password), role=SUPER_ADMIN, is_active=True)
+        user = User(organization_id=organization_id, email=email, first_name="Workspace", last_name="Admin", full_name="Workspace Admin", password_hash=hash_password(password), role=SUPER_ADMIN, is_active=True)
         db.add(user)
         db.flush()
         record_audit(db, user, "bootstrap", "user", user.id, "Initial administrator account created")

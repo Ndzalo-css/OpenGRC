@@ -259,7 +259,9 @@ class LoginInput(BaseModel):
 
 class UserCreate(BaseModel):
     email: str = Field(min_length=5, max_length=254)
-    full_name: str = Field(min_length=2, max_length=120)
+    first_name: str | None = Field(default=None, min_length=1, max_length=60)
+    last_name: str | None = Field(default=None, max_length=60)
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
     job_title: str | None = Field(default=None, max_length=120)
     department: str | None = Field(default=None, max_length=120)
     employee_id: str | None = Field(default=None, max_length=40)
@@ -280,10 +282,21 @@ class UserCreate(BaseModel):
         if not self.roles:
             raise ValueError("Select at least one system role")
         self.role = self.role or self.roles[0]
+        if self.first_name is None and self.full_name:
+            parts = self.full_name.strip().split(maxsplit=1)
+            self.first_name = parts[0]
+            self.last_name = parts[1] if len(parts) > 1 else ""
+        self.first_name = (self.first_name or "").strip()
+        self.last_name = (self.last_name or "").strip()
+        if not self.first_name or not self.last_name and not self.full_name:
+            raise ValueError("Enter a first name and last name")
+        self.full_name = f"{self.first_name} {self.last_name}".strip()
         return self
 
 
 class UserUpdate(BaseModel):
+    first_name: str | None = Field(default=None, min_length=1, max_length=60)
+    last_name: str | None = Field(default=None, max_length=60)
     full_name: str | None = Field(default=None, min_length=2, max_length=120)
     job_title: str | None = Field(default=None, max_length=120)
     department: str | None = Field(default=None, max_length=120)
@@ -302,6 +315,8 @@ class UserOut(BaseModel):
     id: int
     organization_id: int
     email: str
+    first_name: str
+    last_name: str
     full_name: str
     job_title: str | None = None
     department: str | None = None
@@ -325,7 +340,7 @@ class UserOut(BaseModel):
             value.setdefault("roles", value.get("role") and [value["role"]] or [])
         elif hasattr(value, "effective_roles"):
             return {
-                "id": value.id, "email": value.email, "full_name": value.full_name,
+                "id": value.id, "email": value.email, "first_name": value.first_name, "last_name": value.last_name, "full_name": value.full_name,
                 "organization_id": value.organization_id,
                 "job_title": value.job_title, "department": value.department,
                 "employee_id": value.employee_id, "phone": value.phone,
@@ -343,6 +358,7 @@ class DepartmentCreate(BaseModel):
     code: str = Field(min_length=2, max_length=20, pattern=r"^[A-Z0-9_-]+$")
     description: str = ""
     manager_user_id: int | None = None
+    member_user_ids: list[int] = Field(default_factory=list)
     is_active: bool = True
 
     @model_validator(mode="after")

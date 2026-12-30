@@ -119,7 +119,7 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
         raise HTTPException(422, "The reporting manager must belong to this organisation")
     profile = {key: (getattr(data, key) or "").strip() or None for key in ("job_title", "department", "employee_id", "phone", "office_location")}
     roles = data.roles or [data.role]
-    obj = User(organization_id=user.organization_id, email=data.email, full_name=data.full_name.strip(), password_hash=hash_password(data.password), role=data.role or roles[0], roles=roles, is_active=True, manager_user_id=data.manager_user_id, **profile)
+    obj = User(organization_id=user.organization_id, email=data.email, first_name=data.first_name, last_name=data.last_name, full_name=data.full_name, password_hash=hash_password(data.password), role=data.role or roles[0], roles=roles, is_active=True, manager_user_id=data.manager_user_id, **profile)
     assign_departments(db, obj, data.department_ids, roles)
     db.add(obj)
     try:
@@ -148,7 +148,15 @@ def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db), a
         if changes["manager_user_id"] and db.get(User, changes["manager_user_id"]).organization_id != actor.organization_id:
             raise HTTPException(422, "The reporting manager must belong to this organisation")
     if changes.get("full_name") is not None:
-        obj.full_name = changes["full_name"].strip()
+        name_parts = changes["full_name"].strip().split(maxsplit=1)
+        obj.first_name = name_parts[0]
+        obj.last_name = name_parts[1] if len(name_parts) > 1 else ""
+    if changes.get("first_name") is not None:
+        obj.first_name = changes["first_name"].strip()
+    if changes.get("last_name") is not None:
+        obj.last_name = changes["last_name"].strip()
+    if "full_name" in changes or "first_name" in changes or "last_name" in changes:
+        obj.full_name = f"{obj.first_name} {obj.last_name}".strip()
     for key in ("job_title", "department", "employee_id", "phone", "office_location"):
         if key in changes:
             obj_value = changes[key]
