@@ -42,6 +42,25 @@ class RiskMilestoneStatusUpdate(BaseModel):
     status: Literal["Open", "In Progress", "Complete"]
 
 
+class RiskReassessmentCreate(BaseModel):
+    residual_likelihood: int = Field(ge=1, le=5)
+    residual_impact: int = Field(ge=1, le=5)
+    notes: str = Field(min_length=10, max_length=10000)
+    next_reassessment_date: date
+
+
+class RiskReassessmentOut(BaseModel):
+    id: int
+    user_id: int
+    assessed_by: str
+    assessed_on: date
+    residual_likelihood: int
+    residual_impact: int
+    notes: str
+    next_reassessment_date: date
+    created_at: datetime | None = None
+
+
 class RiskCreate(BaseModel):
     title: str = Field(min_length=3, max_length=200)
     description: str = ""
@@ -53,6 +72,7 @@ class RiskCreate(BaseModel):
     department_id: int | None = None
     treatment: Treatment = "Mitigate"
     treatment_plan: str = ""
+    implementation_date: date | None = None
     status: Status = "Open"
     residual_likelihood: int | None = Field(default=None, ge=1, le=5)
     residual_impact: int | None = Field(default=None, ge=1, le=5)
@@ -87,6 +107,7 @@ class ControlCreate(BaseModel):
     objective: str = ""
     owner: str = Field(default="", max_length=120)
     owner_user_id: int | None = None
+    performer_user_ids: list[int] = Field(default_factory=list)
     department_id: int | None = None
     classification: ControlClassification
     control_type: ControlType = "Preventive"
@@ -111,6 +132,7 @@ class ControlCreate(BaseModel):
 
 class ControlOut(ControlCreate):
     id: int
+    performer_names: list[str] = Field(default_factory=list)
     is_starter: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -233,16 +255,12 @@ UserRole = Literal[
     "Super Administrator",
     "GRC Manager",
     "Department Manager",
-    "Department Manager",
-    "Risk Manager / Risk Officer",
-    "Compliance Officer",
-    "Internal Auditor",
-    "Control Owner",
-    "Remediation Owner",
-    "Risk / Compliance Approver",
-    "Executive / Management",
-    "Read-Only / External Auditor",
+    "GRC Officer",
+    "Contributor / Owner",
+    "Auditor",
+    "Viewer",
 ]
+UserResponsibility = Literal["Control Owner", "Risk Owner", "Control Performer", "Remediation Owner", "Evidence Contributor"]
 
 
 class LoginInput(BaseModel):
@@ -271,6 +289,7 @@ class UserCreate(BaseModel):
     department_ids: list[int] = Field(default_factory=list)
     role: UserRole | None = None
     roles: list[UserRole] = Field(default_factory=list)
+    responsibilities: list[UserResponsibility] = Field(default_factory=list)
     password: str = Field(min_length=12, max_length=128)
 
     @model_validator(mode="after")
@@ -281,6 +300,9 @@ class UserCreate(BaseModel):
         self.roles = list(dict.fromkeys(self.roles or ([self.role] if self.role else [])))
         if not self.roles:
             raise ValueError("Select at least one system role")
+        self.responsibilities = list(dict.fromkeys(self.responsibilities))
+        if self.responsibilities and "Contributor / Owner" not in self.roles:
+            raise ValueError("Responsibilities can be assigned only with the Contributor / Owner system role")
         self.role = self.role or self.roles[0]
         if self.first_name is None and self.full_name:
             parts = self.full_name.strip().split(maxsplit=1)
@@ -307,6 +329,7 @@ class UserUpdate(BaseModel):
     department_ids: list[int] | None = None
     role: UserRole | None = None
     roles: list[UserRole] | None = Field(default=None, min_length=1)
+    responsibilities: list[UserResponsibility] | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=12, max_length=128)
 
@@ -328,6 +351,7 @@ class UserOut(BaseModel):
     departments: list[dict[str, object]] = Field(default_factory=list)
     role: UserRole
     roles: list[UserRole] = Field(default_factory=list)
+    responsibilities: list[UserResponsibility] = Field(default_factory=list)
     is_active: bool
     created_at: datetime | None = None
     model_config = ConfigDict(from_attributes=True)
@@ -347,7 +371,7 @@ class UserOut(BaseModel):
                 "office_location": value.office_location, "manager_user_id": value.manager_user_id,
                 "department_ids": [department.id for department in value.departments],
                 "departments": [{"id": department.id, "name": department.name, "code": department.code} for department in value.departments],
-                "role": value.role, "roles": value.effective_roles,
+                "role": value.role, "roles": value.effective_roles, "responsibilities": value.effective_responsibilities,
                 "is_active": value.is_active, "created_at": value.created_at,
             }
         return value

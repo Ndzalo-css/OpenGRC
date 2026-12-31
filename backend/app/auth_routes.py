@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.security import SESSION_COOKIE, current_user, hash_password, new_session, require_roles, revoke_user_sessions, verify_password
 from app.db.session import get_db
 from app.models import AuditLog, Department, NotificationDelivery, SystemSetting, User, UserSession
-from app.roles import DEPARTMENT_MANAGER, GRC_MANAGER, INTERNAL_AUDITOR, RISK_APPROVER, SUPER_ADMIN
+from app.roles import CONTRIBUTOR_OWNER, DEPARTMENT_MANAGER, GRC_MANAGER, INTERNAL_AUDITOR, RISK_APPROVER, SUPER_ADMIN
 from app.schemas import AuditLogOut, LoginInput, SettingsUpdate, UserCreate, UserOut, UserUpdate
 
 router = APIRouter()
@@ -119,7 +119,7 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
         raise HTTPException(422, "The reporting manager must belong to this organisation")
     profile = {key: (getattr(data, key) or "").strip() or None for key in ("job_title", "department", "employee_id", "phone", "office_location")}
     roles = data.roles or [data.role]
-    obj = User(organization_id=user.organization_id, email=data.email, first_name=data.first_name, last_name=data.last_name, full_name=data.full_name, password_hash=hash_password(data.password), role=data.role or roles[0], roles=roles, is_active=True, manager_user_id=data.manager_user_id, **profile)
+    obj = User(organization_id=user.organization_id, email=data.email, first_name=data.first_name, last_name=data.last_name, full_name=data.full_name, password_hash=hash_password(data.password), role=data.role or roles[0], roles=roles, responsibilities=data.responsibilities, is_active=True, manager_user_id=data.manager_user_id, **profile)
     assign_departments(db, obj, data.department_ids, roles)
     db.add(obj)
     try:
@@ -127,7 +127,7 @@ def create_user(data: UserCreate, db: Session = Depends(get_db), user: User = De
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "A user with this email already exists") from exc
-    record_audit(db, user, "create", "user", obj.id, f"Created {obj.email} with roles {', '.join(obj.effective_roles)}")
+    record_audit(db, user, "create", "user", obj.id, f"Created {obj.email} with roles {', '.join(obj.effective_roles)} and responsibilities {', '.join(obj.effective_responsibilities) or 'none'}")
     db.commit()
     db.refresh(obj)
     return obj
@@ -142,6 +142,10 @@ def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db), a
         raise HTTPException(404, "User not found")
     changes = data.model_dump(exclude_unset=True)
     next_roles = changes.get("roles") if "roles" in changes else ([changes["role"]] if changes.get("role") else None)
+    effective_next_roles = next_roles if next_roles is not None else obj.effective_roles
+    next_responsibilities = changes.get("responsibilities", obj.effective_responsibilities)
+    if next_responsibilities and CONTRIBUTOR_OWNER not in effective_next_roles:
+        raise HTTPException(422, "Responsibilities can be assigned only with the Contributor / Owner system role")
     ensure_admin_remains(db, obj, next_roles, changes.get("is_active"))
     if "manager_user_id" in changes:
         validate_user_manager(db, changes["manager_user_id"], obj.id)
@@ -166,6 +170,10 @@ def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db), a
     if next_roles is not None:
         obj.roles = list(dict.fromkeys(next_roles))
         obj.role = SUPER_ADMIN if SUPER_ADMIN in obj.roles else obj.roles[0]
+        if CONTRIBUTOR_OWNER not in obj.roles:
+            obj.responsibilities = []
+    if "responsibilities" in changes:
+        obj.responsibilities = list(dict.fromkeys(changes["responsibilities"] or []))
     if "department_ids" in changes or next_roles is not None:
         assign_departments(db, obj, changes.get("department_ids", [department.id for department in obj.departments]), obj.effective_roles)
     if changes.get("is_active") is not None:

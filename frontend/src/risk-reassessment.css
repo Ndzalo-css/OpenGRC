@@ -1,0 +1,9 @@
+.workflow-reassessment-date{display:grid;gap:6px;color:#647184;font-size:10px;font-weight:700}
+.workflow-reassessment-date input{border:1px solid #e2e7ee;border-radius:7px;padding:9px;color:#39465a;background:#fff;font:inherit;font-size:11px}
+.risk-reassessment-history{display:grid;gap:8px;margin:0 0 14px}
+.risk-reassessment-history>strong{font-size:11px;color:#364255}
+.risk-reassessment-history article{border:1px solid #e5e8ee;border-radius:8px;padding:10px 12px;background:#fafbfd}
+.risk-reassessment-history article>div{display:flex;justify-content:space-between;gap:8px;color:#455269;font-size:10px}
+.risk-reassessment-history article span{color:#7d8796;text-align:right}
+.risk-reassessment-history article p{margin:6px 0 0;color:#596579;font-size:10px;line-height:1.5;white-space:pre-wrap}
+@media(max-width:600px){.risk-reassessment-history article>div{flex-direction:column}.risk-reassessment-history article span{text-align:left}}

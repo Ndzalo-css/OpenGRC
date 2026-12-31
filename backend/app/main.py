@@ -11,7 +11,7 @@ import jwt
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request as FastAPIRequest, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request as FastAPIRequest, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from sqlalchemy import func, select, text
@@ -27,9 +27,9 @@ from app.access_routes import router as access_router
 from app.department_routes import router as department_router
 from app.organization_routes import router as organization_router
 from app.db.session import engine, get_db
-from app.models import Control, Department, Evidence, EvidenceDocumentVersion, Finding, FindingAction, FindingAssignment, FindingControlLink, FindingDocumentVersion, FindingRiskLink, Organization, Risk, RiskMilestone, SystemSetting, User
-from app.roles import ALL_ROLES, AUDIT_MANAGERS, CONTROL_MANAGERS, CONTROL_OWNER, DEPARTMENT_MANAGER, DEPARTMENT_MANAGERS, EXECUTIVE, FINDING_ASSIGNEES, GRC_MANAGER, INTERNAL_AUDITOR, REMEDIATION_OWNER, RISK_APPROVER, RISK_MANAGERS, RISK_OFFICER, REVIEWERS, SUPER_ADMIN
-from app.schemas import ControlCreate, ControlOut, EvidenceOut, EvidenceUpdate, FindingCreate, FindingDocumentUpdate, FindingDocumentVersionOut, FindingOut, LoginInput, ReviewDecision, RiskCreate, RiskMilestoneStatusUpdate, RiskOut
+from app.models import Control, Department, Evidence, EvidenceDocumentVersion, Finding, FindingAction, FindingAssignment, FindingControlLink, FindingDocumentVersion, FindingRiskLink, Organization, Risk, RiskMilestone, RiskReassessment, SystemSetting, User
+from app.roles import ALL_ROLES, AUDIT_MANAGERS, CONTROL_MANAGERS, CONTROL_OWNER, CONTROL_PERFORMER, DEPARTMENT_MANAGER, DEPARTMENT_MANAGERS, EVIDENCE_CONTRIBUTOR, EXECUTIVE, FINDING_ASSIGNEES, GRC_MANAGER, INTERNAL_AUDITOR, REMEDIATION_OWNER, RISK_APPROVER, RISK_MANAGERS, RISK_OFFICER, RISK_OWNER, REVIEWERS, SUPER_ADMIN
+from app.schemas import ControlCreate, ControlOut, EvidenceOut, EvidenceUpdate, FindingCreate, FindingDocumentUpdate, FindingDocumentVersionOut, FindingOut, LoginInput, ReviewDecision, RiskCreate, RiskMilestoneStatusUpdate, RiskOut, RiskReassessmentCreate, RiskReassessmentOut
 
 app = FastAPI(title=settings.app_name, description="Open-source GRC toolkit API", version="0.7.0")
 app.add_middleware(
@@ -98,7 +98,8 @@ def can_view_risk(user: User, record: Risk) -> bool:
     write_effect = access_grant_effect(user, "risk.write", department_id=record.department_id, entity_type="risk", entity_id=record.id)
     if record.organization_id != user.organization_id or read_effect == "deny":
         return False
-    return read_effect == "allow" or write_effect == "allow" or user.has_any_role(ORG_READ_ROLES) or record.department_id is None or (user.has_role(DEPARTMENT_MANAGER) and record.department_id in user_department_ids(user)) or record.owner_user_id == user.id
+    assigned_reviewer = record.acceptance_status == "Pending Review" and record.acceptance_reviewer_email.strip().casefold() == user.email.casefold()
+    return read_effect == "allow" or write_effect == "allow" or assigned_reviewer or user.has_any_role(ORG_READ_ROLES) or record.department_id is None or (user.has_role(DEPARTMENT_MANAGER) and record.department_id in user_department_ids(user)) or record.owner_user_id == user.id
 
 
 def can_view_control(user: User, record: Control) -> bool:
@@ -106,7 +107,19 @@ def can_view_control(user: User, record: Control) -> bool:
     write_effect = access_grant_effect(user, "control.write", department_id=record.department_id, entity_type="control", entity_id=record.id)
     if record.organization_id != user.organization_id or read_effect == "deny":
         return False
-    return read_effect == "allow" or write_effect == "allow" or user.has_any_role(ORG_READ_ROLES) or record.department_id is None or (user.has_role(DEPARTMENT_MANAGER) and record.department_id in user_department_ids(user)) or record.owner_user_id == user.id or (user.has_role(CONTROL_OWNER) and record.owner.strip().casefold() == user.full_name.casefold())
+    return read_effect == "allow" or write_effect == "allow" or user.has_any_role(ORG_READ_ROLES) or record.department_id is None or (user.has_role(DEPARTMENT_MANAGER) and record.department_id in user_department_ids(user)) or control_is_assigned_to(record, user)
+
+
+def control_is_owner(record: Control, user: User) -> bool:
+    return record.owner_user_id == user.id or (user.has_role(CONTROL_OWNER) and record.owner.strip().casefold() == user.full_name.strip().casefold())
+
+
+def control_is_performer(record: Control, user: User) -> bool:
+    return user.has_responsibility(CONTROL_PERFORMER) and any(person.id == user.id for person in record.performers)
+
+
+def control_is_assigned_to(record: Control, user: User) -> bool:
+    return control_is_owner(record, user) or control_is_performer(record, user)
 
 
 def can_view_finding(user: User, record: Finding) -> bool:
@@ -126,6 +139,19 @@ def can_view_report_record(user: User, record, entity_type: str) -> bool:
     if effect == "allow" or record_read == "allow" or record_write == "allow":
         return True
     return {"risk": can_view_risk, "control": can_view_control, "finding": can_view_finding, "evidence": lambda actor, item: can_read_department_record(actor, item.department_id, organization_id=item.organization_id)}[entity_type](user, record)
+
+
+def validate_report_department(user: User, department_id: int | None, db: Session):
+    if department_id is None:
+        return
+    department = db.get(Department, department_id)
+    if department is None or department.organization_id != user.organization_id or not department.is_active:
+        raise HTTPException(404, "Department not found")
+    effect = access_grant_effect(user, "report.read", department_id=department_id)
+    if effect == "deny":
+        raise HTTPException(403, "Report access to this department is denied")
+    if effect != "allow" and not user.has_any_role(ORG_WIDE_ROLES) and department_id not in user_department_ids(user):
+        raise HTTPException(403, "You do not have access to this department")
 
 
 def require_operation(user: User, role_names, resource: str, action: str, department_id: int | None, db: Session, record_id: int | None = None) -> bool:
@@ -244,7 +270,7 @@ def list_risk_owners(db: Session = Depends(get_db), _user: User = Depends(curren
     if not _user.has_any_role(ORG_WIDE_ROLES):
         allowed_departments = user_department_ids(_user)
         people = [person for person in people if person.id == _user.id or allowed_departments.intersection(user_department_ids(person))]
-    return [{"id": person.id, "email": person.email, "full_name": person.full_name, "roles": person.effective_roles, "department_ids": sorted(user_department_ids(person))} for person in people]
+    return [{"id": person.id, "email": person.email, "full_name": person.full_name, "job_title": person.job_title, "department": person.department or "", "roles": person.effective_roles, "responsibilities": person.effective_responsibilities, "department_ids": sorted(user_department_ids(person)), "department_names": [department.name for department in person.departments]} for person in people]
 
 
 def apply_risk_owner(data: RiskCreate, obj: Risk, db: Session, actor: User):
@@ -264,7 +290,7 @@ def apply_risk_details(data: RiskCreate, obj: Risk, db: Session, actor: User):
     apply_risk_owner(data, obj, db, actor)
     validate_reviewer(data.acceptance_reviewer_email, db, actor.organization_id)
     if data.treatment == "Accept" and not data.acceptance_reviewer_email:
-        raise HTTPException(422, "Assign a GRC Manager, Internal Auditor, or Risk / Compliance Approver to review risk acceptance")
+        raise HTTPException(422, "Assign a GRC Manager, Auditor, Super Administrator, or GRC Officer to review risk acceptance")
     if data.treatment == "Accept" and data.acceptance_status in ("Not Required", "Rejected"):
         obj.acceptance_status = "Pending Review"
     elif data.treatment != "Accept":
@@ -312,12 +338,75 @@ def get_risk(risk_id: int, db: Session = Depends(get_db), _user: User = Depends(
     return obj
 
 
+@app.get("/api/risks/{risk_id}/reassessments", response_model=list[RiskReassessmentOut], tags=["Risk Register"])
+def list_risk_reassessments(risk_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    risk = db.get(Risk, risk_id)
+    if risk is None or risk.organization_id != user.organization_id:
+        raise HTTPException(404, "Risk not found")
+    if not can_view_risk(user, risk):
+        raise HTTPException(403, "This risk is outside your department and assigned records")
+    rows = db.execute(select(RiskReassessment, User.full_name).join(User, User.id == RiskReassessment.user_id).where(RiskReassessment.risk_id == risk_id).order_by(RiskReassessment.created_at.desc(), RiskReassessment.id.desc())).all()
+    return [{**{key: getattr(item, key) for key in ("id", "user_id", "assessed_on", "residual_likelihood", "residual_impact", "notes", "next_reassessment_date", "created_at")}, "assessed_by": full_name} for item, full_name in rows]
+
+
+@app.post("/api/risks/{risk_id}/reassessments", response_model=RiskReassessmentOut, status_code=201, tags=["Risk Register"])
+def submit_risk_reassessment(risk_id: int, data: RiskReassessmentCreate, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    risk = db.get(Risk, risk_id)
+    if risk is None or risk.organization_id != user.organization_id:
+        raise HTTPException(404, "Risk not found")
+    assigned_owner = user.has_responsibility(RISK_OWNER) and risk.owner_user_id == user.id
+    if not assigned_owner:
+        explicit_access = require_operation(user, RISK_MANAGERS, "risk", "write", risk.department_id, db, risk.id)
+        if not explicit_access:
+            require_department_write(user, risk.department_id, db)
+    elif access_grant_effect(user, "risk.write", department_id=risk.department_id, entity_type="risk", entity_id=risk.id) == "deny":
+        raise HTTPException(403, "Access to this risk was explicitly denied")
+    if risk.status == "Closed":
+        raise HTTPException(409, "A closed risk cannot be reassessed")
+    if risk.acceptance_status == "Pending Review":
+        raise HTTPException(409, "Complete the pending risk acceptance review before reassessing")
+    if risk.reassessment_date is None or risk.reassessment_date > date.today() + timedelta(days=7):
+        raise HTTPException(409, "This risk is not yet due for reassessment")
+    if data.next_reassessment_date <= date.today():
+        raise HTTPException(422, "Choose a future date for the next reassessment")
+    assessment = RiskReassessment(
+        risk_id=risk.id,
+        user_id=user.id,
+        assessed_on=date.today(),
+        residual_likelihood=data.residual_likelihood,
+        residual_impact=data.residual_impact,
+        notes=data.notes.strip(),
+        next_reassessment_date=data.next_reassessment_date,
+    )
+    risk.residual_likelihood = data.residual_likelihood
+    risk.residual_impact = data.residual_impact
+    risk.reassessment_date = data.next_reassessment_date
+    db.add(assessment)
+    record_audit(db, user, "reassess", "risk", risk.id, f"Residual score {data.residual_likelihood * data.residual_impact}/25; next review {data.next_reassessment_date.isoformat()}")
+    db.commit()
+    db.refresh(assessment)
+    return {"id": assessment.id, "user_id": user.id, "assessed_by": user.full_name, "assessed_on": assessment.assessed_on, "residual_likelihood": assessment.residual_likelihood, "residual_impact": assessment.residual_impact, "notes": assessment.notes, "next_reassessment_date": assessment.next_reassessment_date, "created_at": assessment.created_at}
+
+
 @app.put("/api/risks/{risk_id}", response_model=RiskOut, tags=["Risk Register"])
 def update_risk(risk_id: int, data: RiskCreate, db: Session = Depends(get_db), user: User = Depends(current_user)):
     obj = db.get(Risk, risk_id)
     if not obj or obj.organization_id != user.organization_id:
         raise HTTPException(404, "Risk not found")
-    explicit_access = require_operation(user, RISK_MANAGERS, "risk", "write", obj.department_id, db, obj.id)
+    assigned_risk_owner = user.has_responsibility(RISK_OWNER) and obj.owner_user_id == user.id
+    risk_manager = user.has_any_role(RISK_MANAGERS)
+    if assigned_risk_owner and not risk_manager:
+        effect = access_grant_effect(user, "risk.write", department_id=obj.department_id, entity_type="risk", entity_id=obj.id)
+        if effect == "deny":
+            raise HTTPException(403, "Access to this risk was explicitly denied")
+        explicit_access = effect == "allow"
+        protected_fields = ("title", "description", "category", "owner", "owner_user_id", "department_id", "likelihood", "impact", "treatment", "status", "acceptance_status", "acceptance_reviewer_email", "acceptance_notes")
+        if any(getattr(data, field) != getattr(obj, field) for field in protected_fields):
+            raise HTTPException(403, "Risk Owners can update the treatment plan, implementation date, residual assessment, and reassessment date on their assigned risks")
+        if obj.treatment == "Mitigate" and (not data.treatment_plan.strip() or not data.implementation_date):
+            raise HTTPException(422, "Add a mitigation plan and target implementation date before saving this assigned risk")
+    else:
+        explicit_access = require_operation(user, RISK_MANAGERS, "risk", "write", obj.department_id, db, obj.id)
     if not explicit_access:
         require_department_write(user, obj.department_id, db)
         require_department_write(user, data.department_id, db)
@@ -341,7 +430,7 @@ def update_risk(risk_id: int, data: RiskCreate, db: Session = Depends(get_db), u
 
 
 @app.put("/api/risks/{risk_id}/milestones/{milestone_id}", tags=["Risk Register"])
-def update_risk_milestone(risk_id: int, milestone_id: int, data: RiskMilestoneStatusUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(*RISK_MANAGERS, INTERNAL_AUDITOR, *FINDING_ASSIGNEES))):
+def update_risk_milestone(risk_id: int, milestone_id: int, data: RiskMilestoneStatusUpdate, db: Session = Depends(get_db), user: User = Depends(require_roles(*RISK_MANAGERS, INTERNAL_AUDITOR, RISK_OWNER, *FINDING_ASSIGNEES))):
     risk = db.get(Risk, risk_id)
     if risk is None or risk.organization_id != user.organization_id:
         raise HTTPException(404, "Risk not found")
@@ -350,7 +439,7 @@ def update_risk_milestone(risk_id: int, milestone_id: int, data: RiskMilestoneSt
     milestone = db.get(RiskMilestone, milestone_id)
     if milestone is None or milestone.risk_id != risk_id:
         raise HTTPException(404, "Risk treatment milestone not found")
-    if user.has_any_role(FINDING_ASSIGNEES) and not user.has_any_role((*RISK_MANAGERS, INTERNAL_AUDITOR)) and milestone.owner_user_id != user.id:
+    if (user.has_any_role(FINDING_ASSIGNEES) or user.has_responsibility(RISK_OWNER)) and not user.has_any_role((*RISK_MANAGERS, INTERNAL_AUDITOR)) and milestone.owner_user_id != user.id:
         raise HTTPException(403, "This milestone is not assigned to you")
     milestone.status = data.status
     record_audit(db, user, "update", "risk_milestone", milestone.id, f"Risk #{risk_id}: {milestone.title} -> {data.status}")
@@ -374,7 +463,7 @@ def list_controls(db: Session = Depends(get_db), user: User = Depends(current_us
     return [control for control in controls if can_view_control(user, control)]
 
 
-def apply_control_owner(data: ControlCreate, obj: Control, db: Session, actor: User):
+def apply_control_assignments(data: ControlCreate, obj: Control, db: Session, actor: User):
     person = db.get(User, data.owner_user_id) if data.owner_user_id else None
     if data.owner_user_id and (person is None or not person.is_active or not person.has_role(CONTROL_OWNER)):
         raise HTTPException(422, "Choose an active Control Owner account")
@@ -387,6 +476,18 @@ def apply_control_owner(data: ControlCreate, obj: Control, db: Session, actor: U
     obj.owner_user_id = person.id if person else None
     obj.owner = person.full_name if person else ""
     obj.department_id = data.department_id
+    performer_ids = list(dict.fromkeys(data.performer_user_ids))
+    performers = db.scalars(select(User).where(User.id.in_(performer_ids))).all() if performer_ids else []
+    by_id = {performer.id: performer for performer in performers}
+    if len(by_id) != len(performer_ids):
+        raise HTTPException(422, "Choose active Control Performer accounts")
+    for performer_id in performer_ids:
+        performer = by_id[performer_id]
+        if performer.organization_id != actor.organization_id or not performer.is_active or not performer.has_responsibility(CONTROL_PERFORMER):
+            raise HTTPException(422, "Choose active users with the Control Performer responsibility")
+        if data.department_id and data.department_id not in user_department_ids(performer) and not actor.has_any_role(ORG_WIDE_ROLES) and access_grant_effect(actor, "control.write", department_id=data.department_id, entity_type="control", entity_id=obj.id) != "allow":
+            raise HTTPException(422, "Control performers must belong to the selected department")
+    obj.performers = [by_id[performer_id] for performer_id in performer_ids]
 
 
 def validate_reviewer(reviewer_email: str, db: Session, organization_id: int):
@@ -394,19 +495,19 @@ def validate_reviewer(reviewer_email: str, db: Session, organization_id: int):
         return
     reviewer = db.scalar(select(User).where(func.lower(User.email) == reviewer_email.strip().casefold(), User.organization_id == organization_id, User.is_active.is_(True)))
     if reviewer is None or not reviewer.has_any_role(REVIEWERS):
-        raise HTTPException(422, "Choose an active GRC Manager, Internal Auditor, Super Administrator, or Risk / Compliance Approver as the reviewer")
+        raise HTTPException(422, "Choose an active GRC Manager, Auditor, Super Administrator, or GRC Officer as the reviewer")
 
 
 @app.get("/api/reviewers", tags=["Workflow"])
 def list_reviewers(db: Session = Depends(get_db), _user: User = Depends(current_user)):
     reviewers = [person for person in db.scalars(select(User).where(User.organization_id == _user.organization_id, User.is_active.is_(True)).order_by(User.full_name)).all() if person.has_any_role(REVIEWERS)]
-    return [{"email": reviewer.email, "full_name": reviewer.full_name, "role": reviewer.role, "roles": reviewer.effective_roles} for reviewer in reviewers]
+    return [{"id": reviewer.id, "email": reviewer.email, "full_name": reviewer.full_name, "job_title": reviewer.job_title, "department": reviewer.department or "", "department_names": [department.name for department in reviewer.departments], "role": reviewer.role, "roles": reviewer.effective_roles, "responsibilities": reviewer.effective_responsibilities} for reviewer in reviewers]
 
 
 @app.get("/api/finding-assignees", tags=["Audit Findings"])
 def list_finding_assignees(db: Session = Depends(get_db), _user: User = Depends(current_user)):
     people = [person for person in db.scalars(select(User).where(User.organization_id == _user.organization_id, User.is_active.is_(True)).order_by(User.full_name)).all() if person.has_any_role(FINDING_ASSIGNEES)]
-    return [{"id": person.id, "email": person.email, "full_name": person.full_name, "role": person.role, "roles": person.effective_roles} for person in people]
+    return [{"id": person.id, "email": person.email, "full_name": person.full_name, "job_title": person.job_title, "department": person.department or "", "department_names": [department.name for department in person.departments], "role": person.role, "roles": person.effective_roles, "responsibilities": person.effective_responsibilities} for person in people]
 
 
 @app.get("/api/tasks", tags=["Workflow"])
@@ -419,6 +520,7 @@ def list_tasks(db: Session = Depends(get_db), user: User = Depends(current_user)
         tasks.append({
             "id": f"{entity}:{record.id}:{kind}", "entity": entity, "entity_id": record.id,
             "reference": getattr(record, "reference", f"RISK-{record.id:03d}"), "title": title, "kind": kind, "assignee": assignee,
+            "record_title": record.title, "department_id": record.department_id,
             "due_date": due_date.isoformat() if due_date else None,
             "overdue": bool(due_date and due_date < today),
             "reminder": bool(due_date and due_date <= reminder_date),
@@ -427,9 +529,9 @@ def list_tasks(db: Session = Depends(get_db), user: User = Depends(current_user)
     owner_name = user.full_name.strip().casefold()
     controls = db.scalars(select(Control).where(Control.organization_id == user.organization_id).order_by(Control.due_date, Control.reference)).all()
     for control in controls:
-        if control.owner.strip().casefold() == owner_name and control.assessment_status != "Assessed" and control.review_status != "Pending Review":
-            add_task("control", control, "assessment", "Complete control assessment", control.owner, control.due_date)
-        control_is_own = user.has_role(CONTROL_OWNER) and control.owner.strip().casefold() == owner_name
+        if control_is_assigned_to(control, user) and control.assessment_status != "Assessed" and control.review_status != "Pending Review":
+            add_task("control", control, "assessment", "Complete control assessment", user.full_name, control.due_date)
+        control_is_own = control_is_assigned_to(control, user)
         if control.review_status == "Pending Review" and not control_is_own and control.submitted_by_user_id != user.id and (user.has_role(SUPER_ADMIN) or control.reviewer_email.casefold() == user.email.casefold()):
             add_task("control", control, "review", "Review control assessment", user.full_name, control.due_date)
 
@@ -448,8 +550,11 @@ def list_tasks(db: Session = Depends(get_db), user: User = Depends(current_user)
 
     risks = db.scalars(select(Risk).where(Risk.organization_id == user.organization_id).order_by(Risk.id)).all()
     for risk in risks:
-        if risk.owner_user_id == user.id and risk.reassessment_date and risk.status != "Closed":
-            add_task("risk", risk, "reassessment", "Reassess residual risk", risk.owner, risk.reassessment_date)
+        if risk.owner_user_id == user.id and risk.status != "Closed" and risk.acceptance_status != "Pending Review":
+            if risk.treatment == "Mitigate" and (not risk.treatment_plan.strip() or not risk.implementation_date):
+                add_task("risk", risk, "owner-follow-up", "Add mitigation plan and implementation date", risk.owner, risk.implementation_date)
+            elif risk.reassessment_date and risk.reassessment_date <= reminder_date:
+                add_task("risk", risk, "reassessment", "Reassess residual risk", risk.owner, risk.reassessment_date)
         for milestone in risk.milestones:
             if milestone.owner_user_id == user.id and milestone.status != "Complete":
                 add_task("risk", risk, f"milestone-{milestone.id}", milestone.title, milestone.owner, milestone.due_date)
@@ -470,8 +575,8 @@ def decide_review(entity: str, record_id: int, data: ReviewDecision, db: Session
         raise HTTPException(404, "Workflow item not found")
     if entity == "risk" and (record.owner_user_id == user.id or record.acceptance_submitted_by_user_id == user.id):
         raise HTTPException(403, "Segregation of duties prevents a user from approving their own risk acceptance")
-    if entity == "control" and (record.submitted_by_user_id == user.id or (user.has_role(CONTROL_OWNER) and record.owner.strip().casefold() == user.full_name.strip().casefold())):
-        raise HTTPException(403, "Segregation of duties prevents a user from approving their own control assessment")
+    if entity == "control" and (record.submitted_by_user_id == user.id or control_is_assigned_to(record, user)):
+        raise HTTPException(403, "Segregation of duties prevents assigned control staff from approving their own control assessment")
     if entity == "finding" and (record.submitted_by_user_id == user.id or any(item.user_id == user.id for item in record.assignments)):
         raise HTTPException(403, "Segregation of duties prevents a user from approving their own finding response")
     review_status = record.acceptance_status if entity == "risk" else record.review_status
@@ -498,7 +603,8 @@ def decide_review(entity: str, record_id: int, data: ReviewDecision, db: Session
     if entity == "finding":
         record.reviewed_document_version = db.scalar(select(func.max(FindingDocumentVersion.version_number)).where(FindingDocumentVersion.finding_id == record.id)) or 0
         version_note = f" Â· document version {record.reviewed_document_version}"
-    record_audit(db, user, data.decision.lower().replace(" ", "_"), f"{entity}_review", record.id, f"{data.notes or record.reference}{version_note}")
+    review_reference = getattr(record, "reference", f"RISK-{record.id:03d}")
+    record_audit(db, user, data.decision.lower().replace(" ", "_"), f"{entity}_review", record.id, f"{data.notes or review_reference}{version_note}")
     db.commit()
     return {"id": record.id, "review_status": record.acceptance_status if entity == "risk" else record.review_status, "status": getattr(record, "assessment_status", getattr(record, "status", ""))}
 
@@ -509,8 +615,8 @@ def create_control(data: ControlCreate, db: Session = Depends(get_db), user: Use
     if not explicit_access:
         require_department_write(user, data.department_id, db)
     validate_reviewer(data.reviewer_email, db, user.organization_id)
-    obj = Control(**data.model_dump(), organization_id=user.organization_id, is_starter=False)
-    apply_control_owner(data, obj, db, user)
+    obj = Control(**data.model_dump(exclude={"performer_user_ids"}), organization_id=user.organization_id, is_starter=False)
+    apply_control_assignments(data, obj, db, user)
     db.add(obj)
     try:
         db.flush()
@@ -538,23 +644,33 @@ def update_control(control_id: int, data: ControlCreate, db: Session = Depends(g
     obj = db.get(Control, control_id)
     if not obj or obj.organization_id != user.organization_id:
         raise HTTPException(404, "Control not found")
-    explicit_access = require_operation(user, (*CONTROL_MANAGERS, CONTROL_OWNER), "control", "write", obj.department_id, db, obj.id)
+    explicit_access = require_operation(user, (*CONTROL_MANAGERS, CONTROL_OWNER, CONTROL_PERFORMER), "control", "write", obj.department_id, db, obj.id)
+    assigned_owner = control_is_owner(obj, user)
+    assigned_performer = control_is_performer(obj, user)
+    if not explicit_access and not user.has_any_role(CONTROL_MANAGERS) and not assigned_owner and not assigned_performer:
+        raise HTTPException(403, "Control Owners and assigned Control Performers can update only their assigned controls")
     if not explicit_access:
         require_department_write(user, obj.department_id, db)
         require_department_write(user, data.department_id, db)
     else:
         require_valid_department(user, data.department_id, db)
-    if not explicit_access and user.has_role(CONTROL_OWNER) and not user.has_any_role(CONTROL_MANAGERS) and obj.owner_user_id != user.id and obj.owner.strip().casefold() != user.full_name.strip().casefold():
-        raise HTTPException(403, "Control Owners can update only controls assigned to them")
-    if not explicit_access and user.has_role(CONTROL_OWNER) and not user.has_any_role(CONTROL_MANAGERS) and data.owner_user_id != user.id:
-        raise HTTPException(403, "Control Owners cannot reassign control ownership")
-    if not explicit_access and user.has_role(CONTROL_OWNER) and not user.has_any_role(CONTROL_MANAGERS):
+    if not explicit_access and not user.has_any_role(CONTROL_MANAGERS) and (assigned_owner or assigned_performer):
+        if data.owner_user_id != obj.owner_user_id:
+            raise HTTPException(403, "Assigned control staff cannot reassign control ownership")
+        if sorted(data.performer_user_ids) != sorted(obj.performer_user_ids):
+            raise HTTPException(403, "Assigned control staff cannot reassign control performers")
+    if not explicit_access and assigned_performer and not assigned_owner and not user.has_any_role(CONTROL_MANAGERS):
+        assessment_fields = {"assessment_status", "rating", "assessment_notes", "evidence_description"}
+        submitted = data.model_dump(exclude={"performer_user_ids"})
+        if any(getattr(obj, key) != value for key, value in submitted.items() if key not in assessment_fields):
+            raise HTTPException(403, "Control Performers can update assessment status, rating, notes, and evidence requirements only")
+    if not explicit_access and not user.has_any_role(CONTROL_MANAGERS) and (assigned_owner or assigned_performer):
         if data.reviewer_email != obj.reviewer_email or data.review_status != obj.review_status:
-            raise HTTPException(403, "Control Owners cannot change reviewer assignments or review decisions")
+            raise HTTPException(403, "Assigned control staff cannot change reviewer assignments or review decisions")
     else:
         validate_reviewer(data.reviewer_email, db, user.organization_id)
-    values = data.model_dump()
-    apply_control_owner(data, obj, db, user)
+    values = data.model_dump(exclude={"performer_user_ids"})
+    apply_control_assignments(data, obj, db, user)
     submitting_assessment = data.assessment_status == "Assessed" and (obj.assessment_status != "Assessed" or obj.review_status in ("Not Submitted", "Changes Requested"))
     if submitting_assessment:
         if not obj.reviewer_email:
@@ -598,12 +714,25 @@ def validate_finding_links(data: FindingCreate, db: Session, actor: User):
     if len(linked_risks) != len(risk_ids) or any(item.organization_id != actor.organization_id for item in linked_risks):
         raise HTTPException(404, "A linked risk was not found")
     if data.department_id and not actor.has_any_role(ORG_WIDE_ROLES):
-        if any(item.department_id != data.department_id for item in (*linked_controls, *linked_risks)):
-            raise HTTPException(422, "Linked risks and controls must belong to the finding's department")
+        if any(item.department_id not in (None, data.department_id) for item in (*linked_controls, *linked_risks)):
+            raise HTTPException(422, "Linked risks and controls must be organisation-wide or belong to the finding's department")
     if data.assignee_ids:
         people = [person for person in db.scalars(select(User).where(User.id.in_(set(data.assignee_ids)), User.organization_id == actor.organization_id, User.is_active.is_(True))).all() if person.has_any_role(FINDING_ASSIGNEES)]
         if len(people) != len(set(data.assignee_ids)):
             raise HTTPException(422, "Choose active Control Owner or Remediation Owner accounts for the finding assignments")
+
+
+def validate_finding_assignee_scope(data: FindingCreate, db: Session, actor: User, explicit_access: bool):
+    if not data.department_id or explicit_access or actor.has_any_role(ORG_WIDE_ROLES):
+        return
+    selected_risk_ids = set(data.risk_ids) | ({data.risk_id} if data.risk_id else set())
+    selected_control_ids = set(data.control_ids) | ({data.control_id} if data.control_id else set())
+    linked_risk_owner_ids = set(db.scalars(select(Risk.owner_user_id).where(Risk.id.in_(selected_risk_ids), Risk.organization_id == actor.organization_id, Risk.owner_user_id.is_not(None))).all()) if selected_risk_ids else set()
+    linked_control_owner_ids = set(db.scalars(select(Control.owner_user_id).where(Control.id.in_(selected_control_ids), Control.organization_id == actor.organization_id, Control.owner_user_id.is_not(None))).all()) if selected_control_ids else set()
+    people = db.scalars(select(User).where(User.id.in_(set(data.assignee_ids)), User.organization_id == actor.organization_id, User.is_active.is_(True))).all() if data.assignee_ids else []
+    allowed_record_assignees = linked_risk_owner_ids | linked_control_owner_ids
+    if any(data.department_id not in user_department_ids(person) and person.id not in allowed_record_assignees for person in people):
+        raise HTTPException(422, "Finding assignees must belong to the finding's department or own a linked risk or control")
 
 
 def apply_finding_assignees(obj: Finding, data: FindingCreate, db: Session):
@@ -661,10 +790,7 @@ def create_finding(data: FindingCreate, db: Session = Depends(get_db), user: Use
     if not data.assignee_ids:
         raise HTTPException(422, "Assign this finding to at least one active Control Owner or Remediation Owner before publishing")
     validate_finding_links(data, db, user)
-    if data.department_id and not explicit_access and not user.has_any_role(ORG_WIDE_ROLES):
-        assigned_people = db.scalars(select(User).where(User.id.in_(set(data.assignee_ids)), User.organization_id == user.organization_id)).all()
-        if any(data.department_id not in user_department_ids(person) for person in assigned_people):
-            raise HTTPException(422, "Finding owners must belong to the finding’s department")
+    validate_finding_assignee_scope(data, db, user, explicit_access)
     validate_reviewer(data.reviewer_email, db, user.organization_id)
     obj = Finding(**data.model_dump(exclude={"assignee_ids", "risk_ids", "control_ids", "actions"}), organization_id=user.organization_id)
     apply_finding_assignees(obj, data, db)
@@ -780,10 +906,7 @@ def update_finding(finding_id: int, data: FindingCreate, db: Session = Depends(g
     validate_finding_links(data, db, user)
     if not user.has_any_role(FINDING_ASSIGNEES) or user.has_any_role(AUDIT_MANAGERS):
         validate_reviewer(data.reviewer_email, db, user.organization_id)
-    if data.department_id and not explicit_access and not user.has_any_role(ORG_WIDE_ROLES):
-        assigned_people = db.scalars(select(User).where(User.id.in_(set(data.assignee_ids)), User.organization_id == user.organization_id)).all()
-        if any(data.department_id not in user_department_ids(person) for person in assigned_people):
-            raise HTTPException(422, "Finding owners must belong to the finding’s department")
+    validate_finding_assignee_scope(data, db, user, explicit_access)
     old_document = obj.live_document or ""
     values = data.model_dump(exclude={"assignee_ids", "risk_ids", "control_ids", "actions"})
     submitting_response = data.status == "Remediated" and (obj.status != "Remediated" or obj.review_status != "Pending Review")
@@ -841,7 +964,7 @@ def list_evidence(db: Session = Depends(get_db), user: User = Depends(current_us
         finding = db.get(Finding, item.finding_id) if item.finding_id else None
         effect = access_grant_effect(user, "evidence.read", department_id=item.department_id, entity_type="evidence", entity_id=item.id)
         write_effect = access_grant_effect(user, "evidence.write", department_id=item.department_id, entity_type="evidence", entity_id=item.id)
-        if effect == "allow" or write_effect == "allow" or (effect != "deny" and (can_read_department_record(user, item.department_id, organization_id=item.organization_id) or (control and (control.owner_user_id == user.id or (user.has_role(CONTROL_OWNER) and control.owner.strip().casefold() == user.full_name.casefold()))) or (finding and finding_is_assigned_to(finding, user)))):
+        if effect == "allow" or write_effect == "allow" or (effect != "deny" and (can_read_department_record(user, item.department_id, organization_id=item.organization_id) or (control and control_is_assigned_to(control, user)) or (finding and finding_is_assigned_to(finding, user)))):
             visible.append(item)
     return visible
 
@@ -867,14 +990,14 @@ async def create_evidence(
     if department_id is not None and linked_department_id is not None and department_id != linked_department_id:
         raise HTTPException(422, "Evidence must belong to the same department as its linked record")
     department_id = linked_department_id or department_id
-    explicit_access = require_operation(user, (*CONTROL_MANAGERS, *FINDING_ASSIGNEES), "evidence", "write", department_id, db)
+    explicit_access = require_operation(user, (*CONTROL_MANAGERS, *FINDING_ASSIGNEES, CONTROL_PERFORMER, EVIDENCE_CONTRIBUTOR), "evidence", "write", department_id, db)
     if not explicit_access and user.has_any_role(FINDING_ASSIGNEES) and control_id is None and finding_id is None:
         raise HTTPException(400, "Assigned owners must link evidence to an assigned control or finding")
     if not explicit_access and user.has_role(REMEDIATION_OWNER) and not user.has_any_role(CONTROL_MANAGERS) and control_id is not None:
         raise HTTPException(403, "Remediation Owners can link evidence only to findings assigned to them")
-    if not explicit_access and control_id is not None and user.has_role(CONTROL_OWNER) and not user.has_any_role(CONTROL_MANAGERS):
-        if linked_control.owner.strip().casefold() != user.full_name.strip().casefold():
-            raise HTTPException(403, "Control Owners can attach evidence only to controls assigned to them")
+    if not explicit_access and control_id is not None and (user.has_role(CONTROL_OWNER) or user.has_responsibility(CONTROL_PERFORMER)) and not user.has_any_role(CONTROL_MANAGERS):
+        if not control_is_assigned_to(linked_control, user):
+            raise HTTPException(403, "Control Owners and Performers can attach evidence only to controls assigned to them")
     if not explicit_access and linked_finding is not None and user.has_any_role(FINDING_ASSIGNEES) and not user.has_any_role(AUDIT_MANAGERS) and not finding_is_assigned_to(linked_finding, user):
         raise HTTPException(403, "You can attach evidence only to findings assigned to you")
     if control_id is None and finding_id is None and not user.has_any_role(ORG_WIDE_ROLES) and not explicit_access:
@@ -932,11 +1055,11 @@ def validate_evidence_owner_access(obj: Evidence, user: User, db: Session):
     write_effect = access_grant_effect(user, "evidence.write", department_id=obj.department_id, entity_type="evidence", entity_id=obj.id)
     if obj.organization_id != user.organization_id or effect == "deny":
         raise HTTPException(403, "This evidence is outside your organisation or explicitly denied")
-    if effect == "allow" or write_effect == "allow" or can_read_department_record(user, obj.department_id, organization_id=obj.organization_id):
+    if effect == "allow" or write_effect == "allow" or can_read_department_record(user, obj.department_id, organization_id=obj.organization_id) or (user.has_responsibility(EVIDENCE_CONTRIBUTOR) and obj.department_id in user_department_ids(user)):
         return
     control = db.get(Control, obj.control_id) if obj.control_id else None
     finding = db.get(Finding, obj.finding_id) if obj.finding_id else None
-    control_access = bool(control and (control.owner_user_id == user.id or (user.has_role(CONTROL_OWNER) and control.owner.strip().casefold() == user.full_name.casefold())))
+    control_access = bool(control and control_is_assigned_to(control, user))
     finding_access = bool(finding and finding_is_assigned_to(finding, user))
     if not control_access and not finding_access:
         raise HTTPException(403, "This evidence is outside your department and assigned records")
@@ -951,16 +1074,16 @@ def update_evidence(evidence_id: int, data: EvidenceUpdate, db: Session = Depend
     obj = db.get(Evidence, evidence_id)
     if not obj or obj.organization_id != user.organization_id:
         raise HTTPException(404, "Evidence not found")
-    explicit_access = require_operation(user, (*CONTROL_MANAGERS, *FINDING_ASSIGNEES), "evidence", "write", obj.department_id, db, obj.id)
+    explicit_access = require_operation(user, (*CONTROL_MANAGERS, *FINDING_ASSIGNEES, CONTROL_PERFORMER, EVIDENCE_CONTRIBUTOR), "evidence", "write", obj.department_id, db, obj.id)
     if not explicit_access:
         validate_evidence_owner_access(obj, user, db)
         require_department_write(user, obj.department_id, db)
     if data.control_id is not None and (db.get(Control, data.control_id) is None or db.get(Control, data.control_id).organization_id != user.organization_id):
         raise HTTPException(404, "Linked control not found")
     linked_control = db.get(Control, data.control_id) if data.control_id is not None else None
-    if not explicit_access and data.control_id is not None and user.has_role(CONTROL_OWNER) and not user.has_any_role(CONTROL_MANAGERS):
-        if linked_control.owner.strip().casefold() != user.full_name.strip().casefold():
-            raise HTTPException(403, "Control Owners can update evidence only for controls assigned to them")
+    if not explicit_access and data.control_id is not None and (user.has_role(CONTROL_OWNER) or user.has_responsibility(CONTROL_PERFORMER)) and not user.has_any_role(CONTROL_MANAGERS):
+        if not control_is_assigned_to(linked_control, user):
+            raise HTTPException(403, "Control Owners and Performers can update evidence only for controls assigned to them")
     if data.finding_id is not None and (db.get(Finding, data.finding_id) is None or db.get(Finding, data.finding_id).organization_id != user.organization_id):
         raise HTTPException(404, "Linked finding not found")
     if not explicit_access and data.finding_id is not None and user.has_any_role(FINDING_ASSIGNEES) and not user.has_any_role((*CONTROL_MANAGERS, *AUDIT_MANAGERS)) and not finding_is_assigned_to(db.get(Finding, data.finding_id), user):
@@ -1008,7 +1131,7 @@ def evidence_editor_config(evidence_id: int, db: Session = Depends(get_db), user
     obj = db.get(Evidence, evidence_id)
     if not obj or obj.organization_id != user.organization_id:
         raise HTTPException(404, "Evidence not found")
-    explicit_access = require_operation(user, (*CONTROL_MANAGERS, *FINDING_ASSIGNEES), "evidence", "write", obj.department_id, db, obj.id)
+    explicit_access = require_operation(user, (*CONTROL_MANAGERS, *FINDING_ASSIGNEES, EVIDENCE_CONTRIBUTOR), "evidence", "write", obj.department_id, db, obj.id)
     if not explicit_access:
         validate_evidence_owner_access(obj, user, db)
     extension = Path(obj.original_filename).suffix.lower()
@@ -1177,14 +1300,17 @@ def delete_evidence(evidence_id: int, db: Session = Depends(get_db), user: User 
 
 
 @app.get("/api/reports/summary", tags=["Reports"])
-def report_summary(db: Session = Depends(get_db), _user: User = Depends(current_user)):
-    require_operation(_user, ALL_ROLES, "report", "read", None, db)
-    risks = [item for item in db.scalars(select(Risk)).all() if can_view_report_record(_user, item, "risk")]
-    controls = [item for item in db.scalars(select(Control)).all() if can_view_report_record(_user, item, "control")]
-    findings = [item for item in db.scalars(select(Finding)).all() if can_view_report_record(_user, item, "finding")]
+def report_summary(department_id: int | None = Query(None), db: Session = Depends(get_db), _user: User = Depends(current_user)):
+    validate_report_department(_user, department_id, db)
+    require_operation(_user, ALL_ROLES, "report", "read", department_id, db)
+    risks = [item for item in db.scalars(select(Risk).where(Risk.organization_id == _user.organization_id)).all() if (department_id is None or item.department_id == department_id) and can_view_report_record(_user, item, "risk")]
+    controls = [item for item in db.scalars(select(Control).where(Control.organization_id == _user.organization_id)).all() if (department_id is None or item.department_id == department_id) and can_view_report_record(_user, item, "control")]
+    findings = [item for item in db.scalars(select(Finding).where(Finding.organization_id == _user.organization_id)).all() if (department_id is None or item.department_id == department_id) and can_view_report_record(_user, item, "finding")]
     visible_finding_ids = {item.id for item in findings}
     visible_control_ids = {item.id for item in controls}
-    evidence_rows = db.scalars(select(Evidence)).all()
+    evidence_rows = db.scalars(select(Evidence).where(Evidence.organization_id == _user.organization_id)).all()
+    if department_id is not None:
+        evidence_rows = [item for item in evidence_rows if item.department_id == department_id]
     evidence_count = sum(1 for item in evidence_rows if can_view_report_record(_user, item, "evidence") or item.finding_id in visible_finding_ids or item.control_id in visible_control_ids)
     return {
         "risks": {"total": len(risks), "open": sum(risk.status != "Closed" for risk in risks), "high_or_very_high": sum(risk.inherent_rating in ("High", "Very high") for risk in risks)},
@@ -1202,18 +1328,21 @@ def safe_csv_cell(value):
 
 
 @app.get("/api/reports/export", tags=["Reports"])
-def export_report(dataset: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    require_operation(user, ALL_ROLES, "report", "read", None, db)
+def export_report(dataset: str, department_id: int | None = Query(None), db: Session = Depends(get_db), user: User = Depends(current_user)):
+    validate_report_department(user, department_id, db)
+    require_operation(user, ALL_ROLES, "report", "read", department_id, db)
     datasets = {
-        "risks": ("risks.csv", ["id", "department_id", "title", "description", "category", "owner", "owner_user_id", "likelihood", "impact", "inherent_score", "inherent_rating", "residual_likelihood", "residual_impact", "residual_score", "residual_rating", "reassessment_date", "treatment", "status", "treatment_plan", "acceptance_status", "acceptance_reviewer_email", "acceptance_notes", "created_at"], Risk, Risk.id),
-        "controls": ("controls.csv", ["id", "department_id", "reference", "title", "description", "objective", "classification", "control_type", "frequency", "owner", "owner_user_id", "assessment_status", "rating", "evidence_description", "assessment_notes", "is_starter", "created_at", "updated_at"], Control, Control.reference),
-        "findings": ("findings.csv", ["id", "department_id", "reference", "title", "audit_source", "audit_period", "description", "criteria", "cause", "impact", "recommendation", "management_response", "severity", "status", "owner", "due_date", "remediation_plan", "control_ids", "risk_ids", "review_status", "reviewed_document_version", "created_at", "updated_at"], Finding, Finding.reference),
-        "evidence": ("evidence.csv", ["id", "department_id", "title", "description", "original_filename", "media_type", "size_bytes", "control_id", "finding_id", "uploaded_at"], Evidence, Evidence.id),
+        "risks": ("risks.csv", ["id", "department_id", "department_name", "title", "description", "category", "owner", "owner_user_id", "likelihood", "impact", "inherent_score", "inherent_rating", "residual_likelihood", "residual_impact", "residual_score", "residual_rating", "reassessment_date", "treatment", "status", "treatment_plan", "acceptance_status", "acceptance_reviewer_email", "acceptance_notes", "created_at"], Risk, Risk.id),
+        "controls": ("controls.csv", ["id", "department_id", "department_name", "reference", "title", "description", "objective", "classification", "control_type", "frequency", "owner", "owner_user_id", "assessment_status", "rating", "evidence_description", "assessment_notes", "is_starter", "created_at", "updated_at"], Control, Control.reference),
+        "findings": ("findings.csv", ["id", "department_id", "department_name", "reference", "title", "audit_source", "audit_period", "description", "criteria", "cause", "impact", "recommendation", "management_response", "severity", "status", "owner", "due_date", "remediation_plan", "control_ids", "risk_ids", "review_status", "reviewed_document_version", "created_at", "updated_at"], Finding, Finding.reference),
+        "evidence": ("evidence.csv", ["id", "department_id", "department_name", "title", "description", "original_filename", "media_type", "size_bytes", "control_id", "finding_id", "uploaded_at"], Evidence, Evidence.id),
     }
     if dataset not in datasets:
         raise HTTPException(400, "Choose risks, controls, findings, or evidence")
     filename, fields, model, order_field = datasets[dataset]
-    rows = db.scalars(select(model).order_by(order_field)).all()
+    rows = db.scalars(select(model).where(model.organization_id == user.organization_id).order_by(order_field)).all()
+    if department_id is not None:
+        rows = [row for row in rows if row.department_id == department_id]
     if dataset == "risks":
         rows = [row for row in rows if can_view_report_record(user, row, "risk")]
     elif dataset == "controls":
@@ -1229,20 +1358,24 @@ def export_report(dataset: str, db: Session = Depends(get_db), user: User = Depe
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     writer.writerow(fields)
+    department_names = {item.id: item.name for item in db.scalars(select(Department).where(Department.organization_id == user.organization_id)).all()}
     for row in rows:
-        writer.writerow([safe_csv_cell(getattr(row, field, None)) for field in fields])
+        writer.writerow([safe_csv_cell(department_names.get(row.department_id, "Organisation-wide") if field == "department_name" else getattr(row, field, None)) for field in fields])
     output.seek(0)
     return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @app.get("/api/reports/audit-pack", response_class=HTMLResponse, tags=["Reports"])
-def audit_pack(db: Session = Depends(get_db), user: User = Depends(current_user)):
-    require_operation(user, ALL_ROLES, "report", "read", None, db)
-    findings = [item for item in db.scalars(select(Finding).order_by(Finding.reference)).all() if can_view_report_record(user, item, "finding")]
-    risks = {risk.id: risk for risk in db.scalars(select(Risk)).all() if can_view_report_record(user, risk, "risk")}
-    controls = {control.id: control for control in db.scalars(select(Control)).all() if can_view_report_record(user, control, "control")}
+def audit_pack(department_id: int | None = Query(None), db: Session = Depends(get_db), user: User = Depends(current_user)):
+    validate_report_department(user, department_id, db)
+    require_operation(user, ALL_ROLES, "report", "read", department_id, db)
+    department_names = {item.id: item.name for item in db.scalars(select(Department).where(Department.organization_id == user.organization_id)).all()}
+    scope_name = department_names.get(department_id, "All available departments") if department_id is not None else "All available departments"
+    findings = [item for item in db.scalars(select(Finding).where(Finding.organization_id == user.organization_id).order_by(Finding.reference)).all() if (department_id is None or item.department_id == department_id) and can_view_report_record(user, item, "finding")]
+    risks = {risk.id: risk for risk in db.scalars(select(Risk).where(Risk.organization_id == user.organization_id)).all() if (department_id is None or risk.department_id == department_id) and can_view_report_record(user, risk, "risk")}
+    controls = {control.id: control for control in db.scalars(select(Control).where(Control.organization_id == user.organization_id)).all() if (department_id is None or control.department_id == department_id) and can_view_report_record(user, control, "control")}
     visible_finding_ids = {item.id for item in findings}
-    evidence = [item for item in db.scalars(select(Evidence).where(Evidence.organization_id == user.organization_id).order_by(Evidence.uploaded_at)).all() if can_view_report_record(user, item, "evidence") or item.finding_id in visible_finding_ids]
+    evidence = [item for item in db.scalars(select(Evidence).where(Evidence.organization_id == user.organization_id).order_by(Evidence.uploaded_at)).all() if (department_id is None or item.department_id == department_id) and (can_view_report_record(user, item, "evidence") or item.finding_id in visible_finding_ids or item.control_id in controls)]
     evidence_by_finding = {}
     for item in evidence:
         if item.finding_id:
@@ -1259,7 +1392,7 @@ def audit_pack(db: Session = Depends(get_db), user: User = Depends(current_user)
         actions = "".join(f"<li><strong>{safe(item.title)}</strong> Â· {safe(item.owner or 'Unassigned')} Â· {safe(item.status)} Â· due {safe(item.due_date or 'not set')}</li>" for item in finding.actions) or "<li>No action items recorded.</li>"
         files = "".join(f'<li><a href="/api/evidence/{item.id}/download">{safe(item.title)} ({safe(item.original_filename)})</a></li>' for item in evidence_by_finding.get(finding.id, [])) or "<li>No evidence attached.</li>"
         versions = "".join(f"<li>Version {item.version_number} Â· {safe(item.editor_name)} Â· {safe(item.created_at)}</li>" for item in finding.document_versions) or "<li>No document versions recorded.</li>"
-        sections.append(f"""<article class="finding"><header><div><p class="eyebrow">{safe(finding.reference)} Â· {safe(finding.severity)} Â· {safe(finding.status)}</p><h2>{safe(finding.title)}</h2></div><span>Due {safe(finding.due_date or 'not set')}</span></header>
+        sections.append(f"""<article class="finding"><header><div><p class="eyebrow">{safe(finding.reference)} Â· {safe(finding.severity)} Â· {safe(finding.status)}</p><h2>{safe(finding.title)}</h2><p class="muted">{safe(department_names.get(finding.department_id, "Organisation-wide"))}</p></div><span>Due {safe(finding.due_date or 'not set')}</span></header>
 <dl><dt>Audit source / period</dt><dd>{safe(finding.audit_source or 'Not recorded')} Â· {safe(finding.audit_period or 'Not recorded')}</dd>
 <dt>Auditor observation</dt><dd>{safe(finding.description)}</dd><dt>Criteria</dt><dd>{safe(finding.criteria)}</dd><dt>Cause</dt><dd>{safe(finding.cause)}</dd><dt>Impact</dt><dd>{safe(finding.impact)}</dd><dt>Recommendation</dt><dd>{safe(finding.recommendation)}</dd>
 <dt>Management response</dt><dd>{safe(finding.management_response)}</dd><dt>Shared response document</dt><dd>{safe(finding.live_document)}</dd><dt>Remediation plan</dt><dd>{safe(finding.remediation_plan)}</dd>
@@ -1270,5 +1403,5 @@ def audit_pack(db: Session = Depends(get_db), user: User = Depends(current_user)
     db.commit()
     summary = f"{len(findings)} findings Â· {sum(item.status == 'Open' for item in findings)} open Â· {sum(item.status == 'Closed' for item in findings)} closed"
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Khula Control Point Audit Pack</title><style>
-body{{margin:0;background:#eef1f4;color:#202938;font:14px/1.55 Arial,sans-serif}}main{{max-width:1040px;margin:30px auto;padding:0 22px}}.top{{display:flex;justify-content:space-between;align-items:center;gap:20px}}h1{{margin:0;font-size:28px}}.muted,.eyebrow{{color:#68778a}}.eyebrow{{font-size:11px;text-transform:uppercase;letter-spacing:1px}}.finding{{background:#fff;border:1px solid #dce2ea;border-radius:10px;padding:22px;margin:18px 0;break-inside:avoid}}.finding header{{display:flex;justify-content:space-between;gap:20px;border-bottom:1px solid #e5e9ef;padding-bottom:12px}}h2{{margin:3px 0 8px;font-size:22px}}h3{{font-size:15px;margin:18px 0 6px}}dl{{display:grid;grid-template-columns:180px 1fr;gap:8px 14px}}dt{{font-weight:700;color:#536176}}dd{{margin:0;white-space:normal}}a{{color:#236b49}}button{{border:0;border-radius:7px;padding:10px 15px;background:#17212d;color:#fff;cursor:pointer}}@media print{{body{{background:#fff}}main{{margin:0 auto;max-width:none}}button{{display:none}}.finding{{box-shadow:none;border-color:#b9c2ce}}}}@media(max-width:650px){{dl{{grid-template-columns:1fr;gap:2px}}dd{{margin-bottom:10px}}.top{{align-items:flex-start;flex-direction:column}}}}</style></head><body><main><div class="top"><div><p class="eyebrow">Khula Control Point · Assurance and remediation</p><h1>Audit findings pack</h1><p class="muted">Generated {safe(date.today().isoformat())} · {safe(summary)}</p></div><button onclick="window.print()">Print / Save as PDF</button></div>{''.join(sections) if sections else '<article class="finding">No findings recorded.</article>'}</main></body></html>"""
+body{{margin:0;background:#eef1f4;color:#202938;font:14px/1.55 Arial,sans-serif}}main{{max-width:1040px;margin:30px auto;padding:0 22px}}.top{{display:flex;justify-content:space-between;align-items:center;gap:20px}}h1{{margin:0;font-size:28px}}.muted,.eyebrow{{color:#68778a}}.eyebrow{{font-size:11px;text-transform:uppercase;letter-spacing:1px}}.finding{{background:#fff;border:1px solid #dce2ea;border-radius:10px;padding:22px;margin:18px 0;break-inside:avoid}}.finding header{{display:flex;justify-content:space-between;gap:20px;border-bottom:1px solid #e5e9ef;padding-bottom:12px}}h2{{margin:3px 0 8px;font-size:22px}}h3{{font-size:15px;margin:18px 0 6px}}dl{{display:grid;grid-template-columns:180px 1fr;gap:8px 14px}}dt{{font-weight:700;color:#536176}}dd{{margin:0;white-space:normal}}a{{color:#236b49}}button{{border:0;border-radius:7px;padding:10px 15px;background:#17212d;color:#fff;cursor:pointer}}@media print{{body{{background:#fff}}main{{margin:0 auto;max-width:none}}button{{display:none}}.finding{{box-shadow:none;border-color:#b9c2ce}}}}@media(max-width:650px){{dl{{grid-template-columns:1fr;gap:2px}}dd{{margin-bottom:10px}}.top{{align-items:flex-start;flex-direction:column}}}}</style></head><body><main><div class="top"><div><p class="eyebrow">Khula Control Point · Assurance and remediation</p><h1>Audit findings pack</h1><p class="muted">Department: {safe(scope_name)}</p><p class="muted">Generated {safe(date.today().isoformat())} · {safe(summary)}</p></div><button onclick="window.print()">Print / Save as PDF</button></div>{''.join(sections) if sections else '<article class="finding">No findings recorded.</article>'}</main></body></html>"""
     return HTMLResponse(page)

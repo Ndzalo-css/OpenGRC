@@ -176,7 +176,7 @@ def main() -> None:
     user_parser = commands.add_parser("createuser", help="Interactively create a user account")
     user_parser.add_argument("--email")
     user_parser.add_argument("--name", dest="full_name")
-    user_parser.add_argument("--role", choices=ALL_ROLES, default="Read-Only / External Auditor")
+    user_parser.add_argument("--role", choices=ALL_ROLES, default="Viewer")
     commands.add_parser("send-reminders", help="Send the current due-work email digest once")
     worker_parser = commands.add_parser("notification-worker", help="Run scheduled email reminders continuously")
     worker_parser.add_argument("--interval", type=int, default=3600, help="Seconds between reminder checks")

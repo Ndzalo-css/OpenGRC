@@ -10,6 +10,13 @@ user_departments = Table(
     Column("department_id", ForeignKey("departments.id", ondelete="CASCADE"), primary_key=True),
 )
 
+control_performers = Table(
+    "control_performers",
+    Base.metadata,
+    Column("control_id", ForeignKey("controls.id", ondelete="CASCADE"), primary_key=True),
+    Column("user_id", ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+)
+
 
 class Organization(Base):
     __tablename__ = "organizations"
@@ -52,6 +59,7 @@ class Risk(Base):
     department_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id", ondelete="SET NULL"), nullable=True, index=True)
     treatment: Mapped[str] = mapped_column(String(40), default="Mitigate")
     treatment_plan: Mapped[str] = mapped_column(Text, default="")
+    implementation_date: Mapped[object | None] = mapped_column(Date, nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="Open")
     residual_likelihood: Mapped[int | None] = mapped_column(Integer, nullable=True)
     residual_impact: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -61,6 +69,7 @@ class Risk(Base):
     acceptance_submitted_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     acceptance_notes: Mapped[str] = mapped_column(Text, default="")
     milestones: Mapped[list["RiskMilestone"]] = relationship(back_populates="risk", cascade="all, delete-orphan")
+    reassessments: Mapped[list["RiskReassessment"]] = relationship(back_populates="risk", cascade="all, delete-orphan", order_by="RiskReassessment.created_at.desc()")
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     @property
@@ -95,6 +104,22 @@ class RiskMilestone(Base):
     risk: Mapped[Risk] = relationship(back_populates="milestones")
 
 
+class RiskReassessment(Base):
+    __tablename__ = "risk_reassessments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    risk_id: Mapped[int] = mapped_column(ForeignKey("risks.id", ondelete="CASCADE"), index=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    assessed_on: Mapped[object] = mapped_column(Date, nullable=False)
+    residual_likelihood: Mapped[int] = mapped_column(Integer, nullable=False)
+    residual_impact: Mapped[int] = mapped_column(Integer, nullable=False)
+    notes: Mapped[str] = mapped_column(Text, nullable=False)
+    next_reassessment_date: Mapped[object] = mapped_column(Date, nullable=False)
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    risk: Mapped[Risk] = relationship(back_populates="reassessments")
+
+
 class Control(Base):
     __tablename__ = "controls"
     __table_args__ = (UniqueConstraint("organization_id", "reference", name="uq_controls_organization_reference"),)
@@ -107,6 +132,7 @@ class Control(Base):
     objective: Mapped[str] = mapped_column(Text, default="")
     owner: Mapped[str] = mapped_column(String(120), default="")
     owner_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    performers: Mapped[list["User"]] = relationship(secondary=control_performers, back_populates="performing_controls")
     department_id: Mapped[int | None] = mapped_column(ForeignKey("departments.id", ondelete="SET NULL"), nullable=True, index=True)
     classification: Mapped[str] = mapped_column(String(50), nullable=False)
     control_type: Mapped[str] = mapped_column(String(20), nullable=False, default="Preventive")
@@ -123,6 +149,14 @@ class Control(Base):
     is_starter: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    @property
+    def performer_user_ids(self) -> list[int]:
+        return [person.id for person in self.performers]
+
+    @property
+    def performer_names(self) -> list[str]:
+        return [person.full_name for person in self.performers]
 
 
 class SystemSetting(Base):
@@ -315,23 +349,36 @@ class User(Base):
     office_location: Mapped[str | None] = mapped_column(String(120), nullable=True)
     manager_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(30), nullable=False, default="Read-Only / External Auditor")
+    role: Mapped[str] = mapped_column(String(30), nullable=False, default="Viewer")
     roles: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    responsibilities: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     departments: Mapped[list[Department]] = relationship(secondary=user_departments, back_populates="users")
+    performing_controls: Mapped[list[Control]] = relationship(secondary=control_performers, back_populates="performers")
     access_grants: Mapped[list["UserAccessGrant"]] = relationship(back_populates="user", foreign_keys="UserAccessGrant.user_id", cascade="all, delete-orphan")
 
     @property
     def effective_roles(self) -> list[str]:
         return list(dict.fromkeys(self.roles or [self.role]))
 
+    @property
+    def effective_responsibilities(self) -> list[str]:
+        return list(dict.fromkeys(self.responsibilities or []))
+
     def has_role(self, role: str) -> bool:
-        return role in self.effective_roles
+        return role in self.effective_roles or role in self.effective_responsibilities
 
     def has_any_role(self, roles) -> bool:
-        return bool(set(self.effective_roles).intersection(roles))
+        requested = set(roles)
+        return bool(requested.intersection(self.effective_roles) or requested.intersection(self.effective_responsibilities))
+
+    def has_responsibility(self, responsibility: str) -> bool:
+        return responsibility in self.effective_responsibilities
+
+    def has_any_responsibility(self, responsibilities) -> bool:
+        return bool(set(self.effective_responsibilities).intersection(responsibilities))
 
 
 class UserSession(Base):

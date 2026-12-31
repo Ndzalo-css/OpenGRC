@@ -54,9 +54,13 @@ def send_due_reminders() -> dict[str, int | bool]:
         users_by_email = {user.email.casefold(): user for user in users}
         for control in controls:
             if control.assessment_status != "Assessed" and control.review_status != "Pending Review":
-                owner = users_by_name.get(control.owner.strip().casefold())
-                if owner and control.due_date:
-                    add_task(owner.id, control.reference, control.title, control.due_date, "Control assessment")
+                assigned_people = {person.id: person for person in control.performers if person.is_active}
+                owner = db.get(User, control.owner_user_id) if control.owner_user_id else users_by_name.get(control.owner.strip().casefold())
+                if owner and owner.is_active:
+                    assigned_people[owner.id] = owner
+                if control.due_date:
+                    for person in assigned_people.values():
+                        add_task(person.id, control.reference, control.title, control.due_date, "Control assessment")
             if control.review_status == "Pending Review":
                 reviewer = users_by_email.get(control.reviewer_email.casefold())
                 if reviewer and control.due_date:
